@@ -1,0 +1,27 @@
+# Part 7: Test plan
+
+## 7.1 Unit tests (small functions, no network)
+Duration parser, cache key builder, sponsorship rule, relevance filter, text cleaning, language handling, spike rule (D4), quota counter, aspect merge mapping, week and window date logic.
+
+## 7.2 Integration tests
+- Recorded API responses (fixtures) replay YouTube and LLM calls, so tests use **zero quota**.
+- One optional real "smoke" test per source, run manually, not in CI.
+- Database tests against a temporary Postgres (Docker) from Checkpoint 3.
+
+## 7.3 Failure-case tests
+No captions, transcripts blocked, comments disabled, invalid API key, quota exceeded, empty search results, deleted or private video, LLM invalid JSON (retry then mark failed), LLM timeout, SMTP failure.
+
+## 7.4 Evaluating LLM output
+- Hand-label **100 comments** (sentiment: positive, neutral, negative), with at least 30 in Hindi or Hinglish, and **10 videos** (overall sentiment plus the top 3 aspects).
+- Metrics: accuracy and macro F1, plus a confusion matrix, reported overall and per language.
+- "Good enough" = accuracy ≥ 80% overall and ≥ 70% on Hindi (D1).
+- Faithfulness check: every evidence quote must appear in the source text (automatic test).
+- Re-run the evaluation after any prompt or model change.
+
+## 7.5 Definition of Done (a change is merged only if)
+- Linked to a requirement ID and an issue
+- Tests added and passing in CI, coverage target met
+- `ruff` and `mypy` clean
+- No secrets in the diff
+- Docs or an ADR updated when behavior or design changes
+- Changelog entry added

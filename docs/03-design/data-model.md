@@ -1,0 +1,34 @@
+# Part 5: Data model
+
+## 5.1 Entities and main fields
+
+| Entity | Main fields |
+|---|---|
+| **Product** | id, name, keywords, launch_date, window_start, window_end, status (`active`/`completed`) |
+| **Run** | id, product_id, started_at, finished_at, units_used, stats (JSON), status |
+| **Video** | video_id, product_id, title, channel_title, published_at, duration_s, views, likes, comment_count, is_sponsored_hint, transcript_status, comments_status, data_quality, language |
+| **Transcript** | video_id, language, caption_type (`manual`/`auto`), text |
+| **Comment** | comment_id, video_id, text, like_count, published_at, language (no author fields, D5) |
+| **Extraction** | id, source_type (`video`/`comment`), source_id, aspects (JSON), overall_sentiment, claims (JSON), red_flags (JSON), model, created_at |
+| **AspectScore** | product_id, date, aspect, language, group (`all`/`sponsored`/`organic`), positive, neutral, negative |
+| **Alert** | id, product_id, run_id, type, severity, message, evidence_refs, sent_at |
+| **Report** | id, product_id, kind (`weekly`/`final`), period, content, sent_at |
+
+## 5.2 Relationships
+- One Product has many Runs, Videos, AspectScores, Alerts, Reports.
+- One Video has one Transcript (or none) and many Comments.
+- One Video or Comment has zero or more Extractions (one per model version).
+- An Alert points to the Run that produced it and the items that triggered it.
+
+## 5.3 Uniqueness
+- `video_id` is unique per product.
+- `comment_id` is unique per video.
+- One AspectScore per (product, date, aspect, language, group).
+- One weekly Report per (product, week number).
+
+## 5.4 Raw versus derived
+- **Raw:** API responses, transcript text, comment text. Kept for the window (and purged within 30 days of fetching) so analysis can be re-run when prompts or models improve, and so evidence quotes can be checked.
+- **Derived:** Extractions, AspectScores, Alerts, Reports. Can be rebuilt from raw data.
+
+## 5.5 Change over time
+Each run writes AspectScore rows with a date, so trends are a query over dates. Runs are idempotent (running twice does not duplicate rows), which comes from the uniqueness rules above.

@@ -1,0 +1,21 @@
+# Part 9: Roadmap
+
+**Assumption `[DRAFT]`:** you give 4 to 5 hours per day (about 25 effective hours per week after breaks and debugging). Estimates include about 15% extra for Hindi support. Re-estimate at each checkpoint.
+
+| Milestone | Scope | Estimate | Done when |
+|---|---|---|---|
+| **M0 Foundation** | Approve docs, repo, CI, pre-commit, templates | 2 days | Green CI on the first PR |
+| **M1 (Checkpoint 0) Collector** | Search, details, comments, transcripts (en/hi), cache, quota counter, one run file | 4 to 5 days | One command produces a dataset for the test product |
+| **M2 (Checkpoint 1) Extraction** | Pydantic schema, LLM comparison (ADR-0004), structured output for one video | 3 to 4 days | Valid JSON with aspects, sentiment, evidence |
+| **M3 (Checkpoint 2) Aggregation + evaluation** | Comments analysis, aspect merge, aggregation, 100-comment labelled set, accuracy/F1 | 5 to 6 days | Evaluation report with numbers |
+| **M4 (Checkpoint 3) Database + scheduler** | PostgreSQL, run history, APScheduler, 28-day window | 4 to 5 days | Product starts live monitoring and runs on schedule |
+| **M5 (Checkpoint 4) Output** | Email reports, alerts, read-only dashboard | 6 to 8 days | Weekly email, alert email, dashboard working |
+| **M6 Release** | README, architecture diagram, sample report, demo video, optional deployment | 3 to 4 days | v1.0.0 tagged |
+
+**Total:** about 6 to 7 weeks. Because the monitoring window is 28 days, **start live monitoring right after M4** so one full cycle completes while you build M5 and M6.
+
+**Minimum viable version (if time runs out):** M1 to M3 plus a console or email summary. You can demo collection, analysis, and measured accuracy.
+
+**What to show recruiters:** GitHub repo with README and architecture diagram, a sample weekly report for the test product, the evaluation results, a short demo video, and the docs folder (ADRs, risk register).
+
+**Version 2 backlog:** Reddit, Amazon and Flipkart, competitor comparison, chat with the data, user login, Slack, more languages, Whisper fallback.
