@@ -1,0 +1,66 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project
+
+Product Launch Radar tracks how a product launch is received on YouTube. For each product it collects videos, transcripts and comments over a 28-day window. It then uses an LLM to extract aspects and sentiment, aggregates the results, and sends weekly reports and spike alerts. It is a solo learning and portfolio project, built in milestones M0 to M6 (`docs/05-project/roadmap.md`). Only M0 (scaffold) and part of M1 (Collector) exist in code. Everything else is still only in `docs/`.
+
+## Commands
+
+On Windows, run these from the activated `.venv`:
+
+```
+pip install -e ".[dev]"          # install the package and dev tools
+ruff check .                     # lint (CI)
+mypy src                         # strict type check, src only (CI)
+pytest                           # all tests (CI)
+pytest tests/test_quota.py::test_charge_refuses_to_overspend   # a single test
+pytest --cov=launch_radar        # coverage (target: 70% on core logic, NFR-08)
+pre-commit run --all-files       # ruff --fix plus whitespace, EOF and YAML/TOML checks
+```
+
+CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`, on Python 3.13. `ruff format --check` is not enforced. On Windows it reports every file as unformatted because `core.autocrlf` gives the working copy CRLF line endings.
+
+## Code layout and conventions
+
+- The package lives in `src/launch_radar/` (src layout, ships `py.typed`). mypy runs in `strict` mode, so every function needs full annotations, tests included.
+- `config.Settings.from_env()` reads `LOG_LEVEL` and `YOUTUBE_API_KEY` from the process environment. It does **not** load `.env` itself. `.env.example` lists the variables.
+- `quota.QuotaTracker` must be charged **before** every YouTube API request: `charge("search.list")` and similar. The per-method costs are in `quota.COSTS`. Add a method there before calling it.
+- `youtube.YouTubeClient` takes an injectable `httpx.Client`. Tests pass `httpx.MockTransport` so they never touch the network or spend quota. Keep new API calls testable the same way.
+- Settings and result types are small frozen `@dataclass`es. Pydantic is planned for validating LLM output (FR-13) and is not a dependency yet.
+
+## Architecture (planned, from `docs/03-design/`)
+
+The pipeline runs Scheduler → Collector → Preprocessor → Analyzer (LLM) → Aggregator → Alert engine / Reporter → Notifier, plus a read-only FastAPI + React dashboard. Several pieces are meant to be swappable, so build them behind interfaces from the start:
+
+- `TranscriptProvider`: uses the unofficial `youtube-transcript-api` (ADR-0001). Keep it isolated in one module and pin its version.
+- `LLMClient`: the provider (Groq or Gemini, free tier) is still undecided (ADR-0004).
+- Storage `save_*`/`load_*`: a JSON file cache until M4, then PostgreSQL (ADR-0003).
+- `Collector` with a shared `ContentItem` shape: YouTube only in v1 (ADR-0002).
+- `Notifier`: email in v1.
+
+Constraints that apply across the codebase:
+
+- One failed video, comment set or LLM call is logged with a reason and must never stop a run (FR-07, NFR-04).
+- No commenter names or IDs are stored (D5). Raw YouTube data is purged within 30 days of fetching (NFR-07).
+- Runs are idempotent, enforced by the uniqueness rules in `docs/03-design/data-model.md`.
+- Running cost is zero: free tiers only, and the system backs off when rate-limited instead of paying (NFR-06).
+
+**Known gap:** NFR-03 calls for two quota counters: `search.list` calls (internal limit 80 per day) and all other units (internal limit 8,000 per day). The current `QuotaTracker` has a single 10,000-unit budget that charges search 100 units. Reconcile them before relying on the quota logic.
+
+## Docs and process
+
+- `docs/` holds the requirements (FR-/NFR- IDs), user stories (US-01 to US-09), ADRs and the risk register. Items marked `[DRAFT]` or `[VERIFY]` are not settled yet.
+- The PR template asks for the milestone or user story each change belongs to. The Definition of Done (`docs/04-testing/test-plan.md` §7.5) requires a requirement ID, updated docs or an ADR when the design changes, and a changelog entry.
+- Branch names look like `feat/m1-youtube-search`. Commit messages use Conventional Commits (`feat:`, `chore:`, `ci:`).
+
+## Working rules
+
+- Never read, print, edit or commit `.env` or any API key. Use `config.py`.
+- Work on one branch per task and never commit directly to `main`. Do not push or open PRs; the user does that. CI must be green before a PR is merged.
+- For any change touching more than one file, plan first and wait for the user's approval before writing code.
+- Keep tasks small: one module or one requirement per branch.
+- Never contradict an ADR. If a design needs to change, propose a new or updated ADR and tell the user.
+- Every new function needs full type annotations and a test. Mock all network calls.
+- After finishing a task, briefly explain the design choices in plain language so the user can explain them in interviews.
