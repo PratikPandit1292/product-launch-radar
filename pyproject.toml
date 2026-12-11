@@ -2,7 +2,7 @@
 name = "launch-radar"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["httpx>=0.27"]
 
 [project.optional-dependencies]
 dev = ["ruff", "mypy", "pytest", "pytest-cov", "pre-commit"]
@@ -14,6 +14,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+launch_radar = ["py.typed"]
+
 [tool.ruff]
 line-length = 100
 src = ["src", "tests"]
@@ -24,6 +27,8 @@ select = ["E", "F", "I", "B", "UP"]
 [tool.mypy]
 strict = true
 files = ["src"]
+mypy_path = "src"
+explicit_package_bases = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
