@@ -15,7 +15,7 @@ pip install -e ".[dev]"          # install the package and dev tools
 ruff check .                     # lint (CI)
 mypy src                         # strict type check, src only (CI)
 pytest                           # all tests (CI)
-pytest tests/test_quota.py::test_charge_refuses_to_overspend   # a single test
+pytest tests/test_quota.py::test_unknown_method_is_rejected   # a single test
 pytest --cov=launch_radar        # coverage (target: 70% on core logic, NFR-08)
 pre-commit run --all-files       # ruff --fix plus whitespace, EOF and YAML/TOML checks
 ```
@@ -26,7 +26,7 @@ CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`,
 
 - The package lives in `src/launch_radar/` (src layout, ships `py.typed`). mypy runs in `strict` mode, so every function needs full annotations, tests included.
 - `config.Settings.from_env()` reads `LOG_LEVEL` and `YOUTUBE_API_KEY` from the process environment. It does **not** load `.env` itself. `.env.example` lists the variables.
-- `quota.QuotaTracker` must be charged **before** every YouTube API request: `charge("search.list")` and similar. The per-method costs are in `quota.COSTS`. Add a method there before calling it.
+- `quota.QuotaTracker` must be charged **before** every YouTube API request: `charge("search.list")` and similar. Non-search unit costs are in `quota.UNIT_COSTS`. Add a method there before calling it. Use `ensure_can_afford()` to check a run's estimate before it starts.
 - `youtube.YouTubeClient` takes an injectable `httpx.Client`. Tests pass `httpx.MockTransport` so they never touch the network or spend quota. Keep new API calls testable the same way.
 - Settings and result types are small frozen `@dataclass`es. Pydantic is planned for validating LLM output (FR-13) and is not a dependency yet.
 
@@ -47,7 +47,7 @@ Constraints that apply across the codebase:
 - Runs are idempotent, enforced by the uniqueness rules in `docs/03-design/data-model.md`.
 - Running cost is zero: free tiers only, and the system backs off when rate-limited instead of paying (NFR-06).
 
-**Known gap:** NFR-03 calls for two quota counters: `search.list` calls (internal limit 80 per day) and all other units (internal limit 8,000 per day). The current `QuotaTracker` has a single 10,000-unit budget that charges search 100 units. Reconcile them before relying on the quota logic.
+**Known gap (resolved):** `QuotaTracker` now keeps the two NFR-03 counters: `search.list` calls (limit 80) and other units (limit 8,000). Search has its own bucket and costs no units. Until usage is persisted between runs, the limits apply per run, not per day, and there is no midnight Pacific reset yet.
 
 ## Docs and process
 

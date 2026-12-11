@@ -5,7 +5,7 @@
 | Entity | Main fields |
 |---|---|
 | **Product** | id, name, keywords, launch_date, window_start, window_end, status (`active`/`completed`) |
-| **Run** | id, product_id, started_at, finished_at, units_used, stats (JSON), status |
+| **Run** | id, product_id, started_at, finished_at, search_calls_used, units_used, stats (JSON), status |
 | **Video** | video_id, product_id, title, channel_title, published_at, duration_s, views, likes, comment_count, is_sponsored_hint, transcript_status, comments_status, data_quality, language |
 | **Transcript** | video_id, language, caption_type (`manual`/`auto`), text |
 | **Comment** | comment_id, video_id, text, like_count, published_at, language (no author fields, D5) |

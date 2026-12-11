@@ -33,7 +33,8 @@ def test_search_returns_hits_and_charges_quota() -> None:
     hits = _client(payload, quota).search_videos("iPhone 17 review")
     assert [hit.video_id for hit in hits] == ["abc123"]
     assert hits[0].title == "iPhone review"
-    assert quota.used == 100
+    assert quota.search_calls_used == 1
+    assert quota.units_used == 0
 
 
 def test_search_with_no_items_returns_empty_list() -> None:
@@ -41,7 +42,7 @@ def test_search_with_no_items_returns_empty_list() -> None:
 
 
 def test_search_stops_when_quota_is_exhausted() -> None:
-    quota = QuotaTracker(budget=50)
+    quota = QuotaTracker(search_limit=0)
     with pytest.raises(QuotaExceededError):
         _client({}, quota).search_videos("anything")
 
@@ -50,4 +51,4 @@ def test_search_rejects_bad_max_results() -> None:
     quota = QuotaTracker()
     with pytest.raises(ValueError):
         _client({}, quota).search_videos("x", max_results=0)
-    assert quota.used == 0
+    assert quota.search_calls_used == 0
