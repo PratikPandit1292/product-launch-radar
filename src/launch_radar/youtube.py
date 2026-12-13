@@ -89,6 +89,11 @@ class YouTubeClient:
         self._quota = quota
         self._http = http or httpx.Client(timeout=30.0)
 
+    @property
+    def quota(self) -> QuotaTracker:
+        """The tracker this client charges, for pre-run checks on the same counters."""
+        return self._quota
+
     def search_videos(self, query: str, max_results: int = 20) -> list[VideoHit]:
         if not 1 <= max_results <= MAX_RESULTS_PER_PAGE:
             raise ValueError(f"max_results must be 1 to {MAX_RESULTS_PER_PAGE}")
