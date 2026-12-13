@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 import httpx
 
@@ -15,6 +15,10 @@ logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.googleapis.com/youtube/v3"
 MAX_RESULTS_PER_PAGE = 50
+MAX_COMMENTS_PER_VIDEO = 100  # FR-04, and YouTube's maximum for one commentThreads.list call
+
+# Values of Video.comments_status in the data model.
+CommentsStatus = Literal["ok", "disabled", "not_found", "error"]
 
 # ISO 8601 durations as YouTube returns them, e.g. PT1H2M3S, P1DT2H, P0D.
 _DURATION_RE = re.compile(
@@ -76,6 +80,46 @@ class VideoDetails:
 
 def _optional_int(value: str | None) -> int | None:
     return None if value is None else int(value)
+
+
+@dataclass(frozen=True)
+class Comment:
+    """One top-level comment. Author fields are dropped on purpose (D5)."""
+
+    comment_id: str
+    video_id: str
+    text: str
+    like_count: int
+    published_at: str
+
+    @classmethod
+    def from_api(cls, item: dict[str, Any], video_id: str) -> Comment:
+        top = item["snippet"]["topLevelComment"]
+        snippet = top["snippet"]
+        return cls(
+            comment_id=top["id"],
+            video_id=video_id,
+            text=snippet["textDisplay"],
+            like_count=int(snippet.get("likeCount", 0)),
+            published_at=snippet["publishedAt"],
+        )
+
+
+@dataclass(frozen=True)
+class CommentsResult:
+    """What happened when fetching one video's comments, plus the comments themselves."""
+
+    video_id: str
+    status: CommentsStatus
+    comments: list[Comment] = field(default_factory=list)
+
+
+def _error_reason(response: httpx.Response) -> str | None:
+    """The `reason` YouTube puts in an error body, e.g. "commentsDisabled"."""
+    try:
+        return str(response.json()["error"]["errors"][0]["reason"])
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
 
 
 class YouTubeClient:
@@ -151,3 +195,48 @@ class YouTubeClient:
         if missing:
             logger.info("%d video(s) skipped (not returned or unparseable)", len(missing))
         return details
+
+    def get_comments(
+        self, video_id: str, max_results: int = MAX_COMMENTS_PER_VIDEO
+    ) -> CommentsResult:
+        """Fetch a video's top comments with one commentThreads.list call (1 unit).
+
+        Comments turned off, a missing video, a server error or a timeout give a status
+        instead of an exception, so one video never stops a run (NFR-04). Other errors,
+        such as an invalid API key, raise because they would fail for every video.
+        """
+        if not 1 <= max_results <= MAX_COMMENTS_PER_VIDEO:
+            raise ValueError(f"max_results must be 1 to {MAX_COMMENTS_PER_VIDEO}")
+        self._quota.charge("commentThreads.list")
+        try:
+            response = self._http.get(
+                f"{BASE_URL}/commentThreads",
+                params={
+                    "part": "snippet",
+                    "videoId": video_id,
+                    "maxResults": max_results,
+                    "order": "relevance",
+                    "textFormat": "plainText",
+                    "key": self._api_key,
+                },
+            )
+        except httpx.TransportError as exc:
+            logger.warning("Comments for %s failed: %r", video_id, exc)
+            return CommentsResult(video_id, "error")
+
+        if response.status_code == 403 and _error_reason(response) == "commentsDisabled":
+            return CommentsResult(video_id, "disabled")
+        if response.status_code == 404:
+            return CommentsResult(video_id, "not_found")
+        if response.is_server_error:
+            logger.warning("Comments for %s failed: HTTP %d", video_id, response.status_code)
+            return CommentsResult(video_id, "error")
+        response.raise_for_status()
+
+        comments: list[Comment] = []
+        for item in response.json().get("items", []):
+            try:
+                comments.append(Comment.from_api(item, video_id))
+            except (KeyError, TypeError, ValueError) as exc:
+                logger.warning("Skipping a comment on %s: unparseable (%r)", video_id, exc)
+        return CommentsResult(video_id, "ok", comments)
