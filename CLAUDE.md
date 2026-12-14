@@ -28,6 +28,7 @@ CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`,
 - `config.Settings.from_env()` reads `LOG_LEVEL` and `YOUTUBE_API_KEY` from the process environment, falling back to `.env` in the current folder (via `python-dotenv`, read-only). Terminal values win over the file. `.env.example` lists the variables. Tests must pass their own temporary file and `chdir` away so they never read the real `.env` (see `tests/test_config.py`).
 - `quota.QuotaTracker` must be charged **before** every YouTube API request: `charge("search.list")` and similar. Non-search unit costs are in `quota.UNIT_COSTS`. Add a method there before calling it. Use `ensure_can_afford()` to check a run's estimate before it starts.
 - `youtube.YouTubeClient` takes an injectable `httpx.Client`. Tests pass `httpx.MockTransport` so they never touch the network or spend quota. Keep new API calls testable the same way.
+- `collector.Collector` is the M1 pipeline: purge, quota check, `search.collect_videos`, details, comments, transcripts (via `TranscriptProvider`), grade, then a run file in `data/runs/<product>/`. It reads and writes `cache.JsonCache` (in `data/cache/`). Clock, sleep and timer are injected so tests never wait.
 - Settings and result types are small frozen `@dataclass`es. Pydantic is planned for validating LLM output (FR-13) and is not a dependency yet.
 
 ## Architecture (planned, from `docs/03-design/`)

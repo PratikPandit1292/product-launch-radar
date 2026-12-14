@@ -1,0 +1,344 @@
+import itertools
+import json
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from launch_radar.cache import JsonCache
+from launch_radar.collector import Collector, grade, slugify
+from launch_radar.quota import QuotaExceededError, QuotaTracker
+from launch_radar.transcripts import Transcript, TranscriptResult, TranscriptStatus
+from launch_radar.youtube import CommentsResult, CommentsStatus, YouTubeClient
+
+START = datetime(2026, 12, 14, 10, 30, tzinfo=UTC)
+
+
+@dataclass
+class FakeVideo:
+    """How the fake YouTube and fake transcript provider behave for one video."""
+
+    video_id: str  # 11 characters, like a real ID
+    comment_count: int | None = 5
+    comments: str = "ok"  # "ok", "disabled" or an HTTP status code like "500"
+    transcript: TranscriptStatus = "ok"
+
+
+@dataclass
+class World:
+    """Fake YouTube + fake transcripts, recording every request made."""
+
+    videos: list[FakeVideo]
+    requests: list[str] = field(default_factory=list)
+    transcript_calls: list[str] = field(default_factory=list)
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rsplit("/", 1)[-1]
+        self.requests.append(path)
+        if path == "search":
+            items = [
+                {
+                    "id": {"videoId": v.video_id},
+                    "snippet": {
+                        "title": f"Video {v.video_id}",
+                        "channelTitle": "Channel",
+                        "publishedAt": "2026-12-01T00:00:00Z",
+                    },
+                }
+                for v in self.videos
+            ]
+            return httpx.Response(200, json={"items": items})
+        if path == "videos":
+            wanted = request.url.params["id"].split(",")
+            return httpx.Response(
+                200, json={"items": [self._details(v) for v in self.videos if v.video_id in wanted]}
+            )
+        if path == "commentThreads":
+            video = self._find(request.url.params["videoId"])
+            if video.comments == "disabled":
+                body = {"error": {"errors": [{"reason": "commentsDisabled"}]}}
+                return httpx.Response(403, json=body)
+            if video.comments != "ok":
+                return httpx.Response(int(video.comments))
+            return httpx.Response(200, json={"items": [self._thread(video.video_id)]})
+        raise AssertionError(f"unexpected request {request.url}")
+
+    def fetch(self, video_id: str) -> TranscriptResult:
+        """The fake TranscriptProvider."""
+        self.transcript_calls.append(video_id)
+        status = self._find(video_id).transcript
+        if status != "ok":
+            return TranscriptResult(video_id, status)
+        return TranscriptResult(video_id, "ok", Transcript(video_id, "en", "manual", "great"))
+
+    def _find(self, video_id: str) -> FakeVideo:
+        return next(v for v in self.videos if v.video_id == video_id)
+
+    @staticmethod
+    def _details(video: FakeVideo) -> dict[str, Any]:
+        stats = {"viewCount": "100"}
+        if video.comment_count is not None:
+            stats["commentCount"] = str(video.comment_count)
+        return {
+            "id": video.video_id,
+            "snippet": {
+                "title": f"Video {video.video_id}",
+                "description": "",
+                "channelTitle": "Channel",
+                "publishedAt": "2026-12-01T00:00:00Z",
+            },
+            "contentDetails": {"duration": "PT10M"},
+            "statistics": stats,
+        }
+
+    @staticmethod
+    def _thread(video_id: str) -> dict[str, Any]:
+        return {
+            "snippet": {
+                "topLevelComment": {
+                    "id": f"c-{video_id}",
+                    "snippet": {
+                        "textDisplay": "Nice phone",
+                        "likeCount": 2,
+                        "publishedAt": "2026-12-02T00:00:00Z",
+                        "authorDisplayName": "Secret Person",
+                        "authorChannelId": {"value": "UC-secret"},
+                    },
+                }
+            }
+        }
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = START
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+@dataclass
+class Setup:
+    world: World
+    quota: QuotaTracker
+    clock: FakeClock
+    pauses: list[float]
+    collector: Collector
+
+
+def make(tmp_path: Path, *videos: FakeVideo, quota: QuotaTracker | None = None) -> Setup:
+    world = World(list(videos))
+    quota = quota or QuotaTracker()
+    clock = FakeClock()
+    pauses: list[float] = []
+    client = YouTubeClient(
+        "fake-key", quota, httpx.Client(transport=httpx.MockTransport(world.handler))
+    )
+    ticks = itertools.count()
+    collector = Collector(
+        client,
+        world,
+        JsonCache(tmp_path / "cache", clock),
+        runs_dir=tmp_path / "runs",
+        clock=clock,
+        sleep=pauses.append,
+        timer=lambda: float(next(ticks)),
+    )
+    return Setup(world, quota, clock, pauses, collector)
+
+
+def ids(n: int) -> list[str]:
+    return [f"vid{i:08d}" for i in range(n)]
+
+
+# --- happy path ------------------------------------------------------------
+
+
+def test_full_run_grades_videos_and_writes_run_file(tmp_path: Path) -> None:
+    a, b, c, d = ids(4)
+    s = make(
+        tmp_path,
+        FakeVideo(a),  # comments ok + transcript ok -> full
+        FakeVideo(b, comments="disabled"),  # transcript only -> partial
+        FakeVideo(c, comment_count=0, transcript="no_captions"),  # comments only -> partial
+        FakeVideo(d, comments="disabled", transcript="error"),  # neither -> metadata_only
+    )
+    run = s.collector.collect("iPhone 17 Pro", ["camera"])
+
+    assert [v.data_quality for v in run.videos] == ["full", "partial", "partial", "metadata_only"]
+    assert run.path == tmp_path / "runs" / "iphone-17-pro" / "2026-12-14T10-30-00Z.json"
+
+    record = json.loads(run.path.read_text(encoding="utf-8"))
+    assert record["schema"] == 1
+    assert record["summary"]["product"] == "iPhone 17 Pro"
+    assert record["summary"]["keywords"] == ["camera"]
+    assert len(record["videos"]) == 4
+    assert record["videos"][0]["comments"]["comments"][0]["text"] == "Nice phone"
+    assert record["videos"][0]["transcript"]["transcript"]["text"] == "great"
+
+    counts = run.summary.counts
+    assert counts["videos"] == 4
+    assert counts["comments"] == 1
+    assert counts["quality_full"] == 1
+    assert counts["quality_partial"] == 2
+    assert counts["quality_metadata_only"] == 1
+    assert counts["comments_disabled"] == 2
+    assert counts["transcripts_no_captions"] == 1
+    assert set(run.summary.stage_seconds) == {
+        "cleanup", "search", "details", "comments", "transcripts"
+    }
+    # 5 queries (4 templates + 1 keyword), 1 details batch, 3 comment calls (one skipped)
+    assert run.summary.quota == {"search_calls_used": 5, "units_used": 4}
+
+
+def test_run_file_has_no_commenter_identity(tmp_path: Path) -> None:
+    run = make(tmp_path, FakeVideo(ids(1)[0])).collector.collect("Phone")
+    raw = run.path.read_text(encoding="utf-8")
+    assert "Secret Person" not in raw
+    assert "UC-secret" not in raw
+
+
+# --- cache use and quota saving ---------------------------------------------
+
+
+def test_second_run_reuses_cached_comments_and_transcripts(tmp_path: Path) -> None:
+    s = make(tmp_path, *(FakeVideo(i) for i in ids(3)))
+    s.collector.collect("Phone")
+    s.world.requests.clear()
+    s.world.transcript_calls.clear()
+    units_before = s.quota.units_used
+
+    s.clock.now = START + timedelta(hours=1)
+    run = s.collector.collect("Phone")
+
+    assert "commentThreads" not in s.world.requests
+    assert s.world.transcript_calls == []
+    assert "videos" in s.world.requests  # details are always fetched fresh
+    assert s.quota.units_used - units_before == 1
+    assert run.summary.counts["comments_from_cache"] == 3
+    assert run.summary.counts["transcripts_from_cache"] == 3
+    assert [v.data_quality for v in run.videos] == ["full"] * 3
+
+
+def test_zero_comment_count_makes_no_request(tmp_path: Path) -> None:
+    s = make(tmp_path, FakeVideo(ids(1)[0], comment_count=0))
+    run = s.collector.collect("Phone")
+    assert "commentThreads" not in s.world.requests
+    assert run.videos[0].comments == CommentsResult(ids(1)[0], "ok")
+    assert run.summary.counts["comments_skipped_zero"] == 1
+
+
+def test_hidden_comment_count_still_asks_youtube(tmp_path: Path) -> None:
+    s = make(tmp_path, FakeVideo(ids(1)[0], comment_count=None))
+    s.collector.collect("Phone")
+    assert "commentThreads" in s.world.requests
+
+
+# --- transcripts: pauses and the 3-strikes rule ------------------------------
+
+
+def test_pauses_between_transcript_requests_only(tmp_path: Path) -> None:
+    s = make(tmp_path, *(FakeVideo(i) for i in ids(3)))
+    s.collector.collect("Phone")
+    assert s.pauses == [1.0, 1.0]  # between 3 requests, not before the first
+
+    s.pauses.clear()
+    s.collector.collect("Phone")  # all cached now
+    assert s.pauses == []
+
+
+def test_three_blocks_in_a_row_stop_transcript_requests(tmp_path: Path) -> None:
+    s = make(tmp_path, *(FakeVideo(i, transcript="blocked") for i in ids(5)))
+    run = s.collector.collect("Phone")
+    assert s.world.transcript_calls == ids(5)[:3]
+    assert [v.transcript.status for v in run.videos] == ["blocked"] * 5
+    assert run.summary.counts["transcripts_not_tried"] == 2
+
+
+def test_a_success_resets_the_block_count(tmp_path: Path) -> None:
+    statuses: list[TranscriptStatus] = ["blocked", "blocked", "ok", "blocked", "blocked", "ok"]
+    s = make(tmp_path, *(FakeVideo(i, transcript=t) for i, t in zip(ids(6), statuses, strict=True)))
+    s.collector.collect("Phone")
+    assert len(s.world.transcript_calls) == 6
+
+
+def test_blocked_transcripts_are_retried_next_run(tmp_path: Path) -> None:
+    s = make(tmp_path, FakeVideo(ids(1)[0], transcript="blocked"))
+    s.collector.collect("Phone")
+    s.collector.collect("Phone")
+    assert len(s.world.transcript_calls) == 2
+
+
+# --- failures ----------------------------------------------------------------
+
+
+def test_one_failing_video_does_not_stop_the_run(tmp_path: Path) -> None:
+    a, b = ids(2)
+    s = make(tmp_path, FakeVideo(a, comments="500"), FakeVideo(b))
+    run = s.collector.collect("Phone")
+    assert [v.comments.status for v in run.videos] == ["error", "ok"]
+    assert [v.data_quality for v in run.videos] == ["partial", "full"]
+
+
+@pytest.mark.parametrize(
+    "quota", [QuotaTracker(search_limit=3), QuotaTracker(unit_limit=50)], ids=["searches", "units"]
+)
+def test_refuses_to_start_without_worst_case_quota(tmp_path: Path, quota: QuotaTracker) -> None:
+    s = make(tmp_path, FakeVideo(ids(1)[0]), quota=quota)
+    with pytest.raises(QuotaExceededError):
+        s.collector.collect("Phone")
+    assert s.world.requests == []
+    assert not (tmp_path / "runs").exists()
+
+
+# --- 30-day clean-up of run files (NFR-07) ------------------------------------
+
+
+def test_old_run_files_are_purged(tmp_path: Path) -> None:
+    s = make(tmp_path, FakeVideo(ids(1)[0]))
+    old = s.collector.collect("Phone").path
+    folder = old.parent
+    (folder / "broken.json").write_text("{nope", encoding="utf-8")
+    (folder / "half.json.tmp").write_text("...", encoding="utf-8")
+
+    s.clock.now = START + timedelta(days=31)
+    new = s.collector.collect("Phone")
+
+    assert not old.exists()
+    assert sorted(p.name for p in folder.iterdir()) == [new.path.name]
+    assert new.summary.counts["run_files_purged"] == 3
+
+
+def test_recent_run_files_are_kept(tmp_path: Path) -> None:
+    s = make(tmp_path, FakeVideo(ids(1)[0]))
+    first = s.collector.collect("Phone").path
+    s.clock.now = START + timedelta(days=5)
+    s.collector.collect("Phone")
+    assert first.exists()
+
+
+# --- small helpers -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("comments", "transcript", "expected"),
+    [
+        ("ok", "ok", "full"),
+        ("ok", "no_captions", "partial"),
+        ("disabled", "ok", "partial"),
+        ("error", "blocked", "metadata_only"),
+    ],
+)
+def test_grade(comments: CommentsStatus, transcript: TranscriptStatus, expected: str) -> None:
+    assert grade(CommentsResult("v", comments), TranscriptResult("v", transcript)) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "slug"),
+    [("iPhone 17 Pro", "iphone-17-pro"), ("  Car X!! ", "car-x"), ("आईफोन", "product")],
+)
+def test_slugify(name: str, slug: str) -> None:
+    assert slugify(name) == slug
