@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from launch_radar.quota import QuotaExceededError, QuotaTracker
-from launch_radar.youtube import YouTubeClient, parse_duration
+from launch_radar.youtube import Comment, YouTubeClient, parse_duration
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -183,3 +183,140 @@ def test_details_stops_when_quota_runs_out_mid_batch() -> None:
         _details_client(quota, requested).get_video_details([f"v{i}" for i in range(60)])
     assert len(requested) == 1
     assert quota.units_used == 1
+
+
+# --- comments --------------------------------------------------------------
+
+
+def _thread(comment_id: str, text: str = "Great camera", likes: int = 3) -> dict[str, Any]:
+    """A commentThreads.list item, including the author fields we must not keep."""
+    return {
+        "id": comment_id,
+        "snippet": {
+            "videoId": "vid",
+            "topLevelComment": {
+                "id": comment_id,
+                "snippet": {
+                    "textDisplay": text,
+                    "likeCount": likes,
+                    "publishedAt": "2026-09-21T08:00:00Z",
+                    "authorDisplayName": "Some Person",
+                    "authorChannelId": {"value": "UC-secret"},
+                    "authorProfileImageUrl": "https://example.com/me.jpg",
+                },
+            },
+        },
+    }
+
+
+def _error(status: int, reason: str) -> httpx.Response:
+    return httpx.Response(status, json={"error": {"code": status, "errors": [{"reason": reason}]}})
+
+
+def _comments_client(
+    respond: Handler, quota: QuotaTracker, seen: list[httpx.Request] | None = None
+) -> YouTubeClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/commentThreads")
+        if seen is not None:
+            seen.append(request)
+        return respond(request)
+
+    return _mock_client(handler, quota)
+
+
+def _ok(*items: dict[str, Any]) -> Handler:
+    return lambda _request: httpx.Response(200, json={"items": list(items)})
+
+
+def test_comments_maps_fields_and_sends_right_params() -> None:
+    quota = QuotaTracker()
+    seen: list[httpx.Request] = []
+    result = _comments_client(_ok(_thread("c1")), quota, seen).get_comments("vid")
+
+    assert result.status == "ok"
+    assert result.comments == [
+        Comment("c1", "vid", "Great camera", 3, "2026-09-21T08:00:00Z")
+    ]
+    params = seen[0].url.params
+    assert params["videoId"] == "vid"
+    assert params["part"] == "snippet"
+    assert params["maxResults"] == "100"
+    assert params["order"] == "relevance"
+    assert params["textFormat"] == "plainText"
+    assert quota.units_used == 1
+
+
+def test_comments_never_keep_author_identity() -> None:
+    assert {f for f in Comment.__dataclass_fields__ if "author" in f} == set()
+    result = _comments_client(_ok(_thread("c1")), QuotaTracker()).get_comments("vid")
+    stored = repr(result)
+    assert "Some Person" not in stored
+    assert "UC-secret" not in stored
+
+
+def test_comments_disabled_gives_disabled_status_and_still_charges() -> None:
+    quota = QuotaTracker()
+    result = _comments_client(lambda _r: _error(403, "commentsDisabled"), quota).get_comments("vid")
+    assert (result.status, result.comments) == ("disabled", [])
+    assert quota.units_used == 1
+
+
+def test_comments_missing_video_gives_not_found() -> None:
+    client = _comments_client(lambda _r: _error(404, "videoNotFound"), QuotaTracker())
+    assert client.get_comments("vid").status == "not_found"
+
+
+def test_comments_server_error_gives_error_and_logs(caplog: pytest.LogCaptureFixture) -> None:
+    client = _comments_client(lambda _r: httpx.Response(503), QuotaTracker())
+    with caplog.at_level(logging.WARNING, logger="launch_radar.youtube"):
+        result = client.get_comments("vid")
+    assert result.status == "error"
+    assert "Comments for vid failed: HTTP 503" in caplog.text
+
+
+def test_comments_timeout_gives_error() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("slow", request=request)
+
+    assert _comments_client(respond, QuotaTracker()).get_comments("vid").status == "error"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [_error(400, "keyInvalid"), _error(403, "quotaExceeded"), _error(403, "forbidden")],
+)
+def test_comments_errors_affecting_every_video_are_raised(response: httpx.Response) -> None:
+    client = _comments_client(lambda _r: response, QuotaTracker())
+    with pytest.raises(httpx.HTTPStatusError):
+        client.get_comments("vid")
+
+
+def test_comments_skips_and_logs_unparseable_item(caplog: pytest.LogCaptureFixture) -> None:
+    broken = _thread("bad")
+    del broken["snippet"]["topLevelComment"]["snippet"]["textDisplay"]
+    client = _comments_client(_ok(broken, _thread("good")), QuotaTracker())
+    with caplog.at_level(logging.WARNING, logger="launch_radar.youtube"):
+        result = client.get_comments("vid")
+    assert [c.comment_id for c in result.comments] == ["good"]
+    assert "Skipping a comment on vid" in caplog.text
+
+
+def test_comments_empty_response_is_ok_with_no_comments() -> None:
+    result = _comments_client(_ok(), QuotaTracker()).get_comments("vid")
+    assert (result.status, result.comments) == ("ok", [])
+
+
+@pytest.mark.parametrize("max_results", [0, 101])
+def test_comments_rejects_bad_max_results_without_charging(max_results: int) -> None:
+    quota = QuotaTracker()
+    with pytest.raises(ValueError, match="max_results"):
+        _comments_client(_ok(), quota).get_comments("vid", max_results=max_results)
+    assert quota.units_used == 0
+
+
+def test_comments_stop_before_request_when_quota_is_exhausted() -> None:
+    seen: list[httpx.Request] = []
+    with pytest.raises(QuotaExceededError):
+        _comments_client(_ok(), QuotaTracker(unit_limit=0), seen).get_comments("vid")
+    assert seen == []
