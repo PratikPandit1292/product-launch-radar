@@ -1,0 +1,10 @@
+# ADR-0007: Multi-tenancy (several brands in one system)
+**Status:** Proposed for v2 `[YOU]`. Not built in v1: D10 (single user, no login) and Q6 (user login out of v1) still apply.
+**Context:** The system could serve many brands (phones, fitness products, cars) at once. Each brand's monitored products and results are business-sensitive, and one brand's heavy use should not use up another brand's YouTube quota.
+**Decision (for v2):**
+- Each brand gets its own identity (`brand_id`, a login). **Private per brand:** products, keywords, extractions, scores, alerts, reports, settings. Every derived row and every API/dashboard query is filtered by `brand_id`.
+- **Raw public YouTube data is shared:** a public video's details, comments and transcript are the same for everyone, so they are fetched and cached once. This saves quota and lowers the risk of being blocked (R1). Which brand looked at which video is stored only on the private side.
+- **Quota per brand, by "bring your own key":** YouTube counts quota per Google Cloud *project*, not per API key, so several keys in our own project would still share one quota. Each brand provides a key from its own project, and gets its own `QuotaTracker`. Keys are stored encrypted, never logged.
+**Alternatives:** Separate raw cache per brand (simple isolation, but fetches the same public video many times); several keys in one project (does not split quota); one deployment per brand (full isolation, but more to run and update).
+**Consequences:** (+) Real isolation of private data and quota; no duplicate fetching. (−) Needs login, a brand list, encrypted key storage, per-brand schedules and dashboard access control: several weeks of work, so it waits for v2. Check the YouTube API Developer Policies on customer-provided keys and quota before building `[VERIFY]`.
+**Prepared in v1 (cheap now, saves rework later):** the cache location is a parameter, not hard-coded; the data model already separates raw from derived data (§5.4); `QuotaTracker` is an object, so one per brand is natural.
