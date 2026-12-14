@@ -18,4 +18,4 @@
 
 **What to show recruiters:** GitHub repo with README and architecture diagram, a sample weekly report for the test product, the evaluation results, a short demo video, and the docs folder (ADRs, risk register).
 
-**Version 2 backlog:** Reddit, Amazon and Flipkart, competitor comparison, chat with the data, user login, Slack, more languages, Whisper fallback.
+**Version 2 backlog:** Reddit, Amazon and Flipkart, competitor comparison, chat with the data, user login and multi-brand support with per-brand API keys (ADR-0007), Slack, more languages, Whisper fallback.
