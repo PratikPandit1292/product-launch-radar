@@ -8,3 +8,5 @@ __pycache__/
 *.egg-info/
 .coverage
 htmlcov/
+# Cached YouTube data (never commit it; purged after 30 days, NFR-07)
+data/
