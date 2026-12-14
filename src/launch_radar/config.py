@@ -1,9 +1,15 @@
-"""Application settings, read from environment variables."""
+"""Application settings, read from environment variables and an optional .env file."""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import dotenv_values
+
+# Looked up in the folder the program is started from (the project root).
+DEFAULT_ENV_FILE = Path(".env")
 
 
 @dataclass(frozen=True)
@@ -14,10 +20,17 @@ class Settings:
     youtube_api_key: str = ""
 
     @classmethod
-    def from_env(cls) -> Settings:
-        return cls(
-            log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
-            youtube_api_key=os.environ.get("YOUTUBE_API_KEY", ""),
-        )
+    def from_env(cls, env_file: str | Path | None = DEFAULT_ENV_FILE) -> Settings:
+        """Build settings from the environment, falling back to `env_file`.
 
-    
+        Variables set in the terminal win over the file. A missing file is fine (CI has
+        none). The file is only read: the process environment is never changed.
+        """
+        values: dict[str, str | None] = {}
+        if env_file is not None and Path(env_file).is_file():
+            values.update(dotenv_values(env_file))
+        values.update(os.environ)
+        return cls(
+            log_level=(values.get("LOG_LEVEL") or "INFO").upper(),
+            youtube_api_key=values.get("YOUTUBE_API_KEY") or "",
+        )
