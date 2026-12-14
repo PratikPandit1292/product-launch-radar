@@ -320,3 +320,39 @@ def test_comments_stop_before_request_when_quota_is_exhausted() -> None:
     with pytest.raises(QuotaExceededError):
         _comments_client(_ok(), QuotaTracker(unit_limit=0), seen).get_comments("vid")
     assert seen == []
+
+
+# --- the API key never appears in a URL --------------------------------------
+
+SECRET = "AIzaSECRET-TEST-KEY-0000000000000000000"
+
+
+def _recording_client(seen: list[httpx.Request], status: int = 200) -> YouTubeClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(status, json={"items": []})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    return YouTubeClient(SECRET, QuotaTracker(), http)
+
+
+def test_every_request_sends_the_key_in_the_header_not_the_url() -> None:
+    seen: list[httpx.Request] = []
+    client = _recording_client(seen)
+    client.search_videos("phone")
+    client.get_video_details(["abc"])
+    client.get_comments("abc")
+
+    assert [r.url.path.rsplit("/", 1)[-1] for r in seen] == ["search", "videos", "commentThreads"]
+    for request in seen:
+        assert request.headers["X-goog-api-key"] == SECRET
+        assert "key" not in request.url.params
+        assert SECRET not in str(request.url)
+
+
+@pytest.mark.parametrize("status", [400, 403, 500])
+def test_error_messages_do_not_contain_the_key(status: int) -> None:
+    with pytest.raises(httpx.HTTPStatusError) as caught:
+        _recording_client([], status).search_videos("phone")
+    assert SECRET not in str(caught.value)
+    assert SECRET not in repr(caught.value)

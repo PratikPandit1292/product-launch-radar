@@ -14,6 +14,7 @@ from launch_radar.quota import QuotaTracker
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.googleapis.com/youtube/v3"
+API_KEY_HEADER = "X-goog-api-key"  # Google's documented header for API keys
 MAX_RESULTS_PER_PAGE = 50
 MAX_COMMENTS_PER_VIDEO = 100  # FR-04, and YouTube's maximum for one commentThreads.list call
 
@@ -138,19 +139,25 @@ class YouTubeClient:
         """The tracker this client charges, for pre-run checks on the same counters."""
         return self._quota
 
+    def _get(self, endpoint: str, params: dict[str, str | int]) -> httpx.Response:
+        """Every API request goes through here.
+
+        The key travels in the X-goog-api-key header, never in the URL, so it cannot
+        leak through error messages, tracebacks or logs (they all include the URL).
+        """
+        return self._http.get(
+            f"{BASE_URL}/{endpoint}",
+            params=params,
+            headers={API_KEY_HEADER: self._api_key},
+        )
+
     def search_videos(self, query: str, max_results: int = 20) -> list[VideoHit]:
         if not 1 <= max_results <= MAX_RESULTS_PER_PAGE:
             raise ValueError(f"max_results must be 1 to {MAX_RESULTS_PER_PAGE}")
         self._quota.charge("search.list")
-        response = self._http.get(
-            f"{BASE_URL}/search",
-            params={
-                "part": "snippet",
-                "q": query,
-                "type": "video",
-                "maxResults": max_results,
-                "key": self._api_key,
-            },
+        response = self._get(
+            "search",
+            {"part": "snippet", "q": query, "type": "video", "maxResults": max_results},
         )
         response.raise_for_status()
         items = response.json().get("items", [])
@@ -175,13 +182,9 @@ class YouTubeClient:
         for start in range(0, len(unique_ids), MAX_RESULTS_PER_PAGE):
             batch = unique_ids[start : start + MAX_RESULTS_PER_PAGE]
             self._quota.charge("videos.list")
-            response = self._http.get(
-                f"{BASE_URL}/videos",
-                params={
-                    "part": "snippet,contentDetails,statistics",
-                    "id": ",".join(batch),
-                    "key": self._api_key,
-                },
+            response = self._get(
+                "videos",
+                {"part": "snippet,contentDetails,statistics", "id": ",".join(batch)},
             )
             response.raise_for_status()
             for item in response.json().get("items", []):
@@ -209,15 +212,14 @@ class YouTubeClient:
             raise ValueError(f"max_results must be 1 to {MAX_COMMENTS_PER_VIDEO}")
         self._quota.charge("commentThreads.list")
         try:
-            response = self._http.get(
-                f"{BASE_URL}/commentThreads",
-                params={
+            response = self._get(
+                "commentThreads",
+                {
                     "part": "snippet",
                     "videoId": video_id,
                     "maxResults": max_results,
                     "order": "relevance",
                     "textFormat": "plainText",
-                    "key": self._api_key,
                 },
             )
         except httpx.TransportError as exc:
