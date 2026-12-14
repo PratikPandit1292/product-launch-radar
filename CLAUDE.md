@@ -25,7 +25,7 @@ CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`,
 ## Code layout and conventions
 
 - The package lives in `src/launch_radar/` (src layout, ships `py.typed`). mypy runs in `strict` mode, so every function needs full annotations, tests included.
-- `config.Settings.from_env()` reads `LOG_LEVEL` and `YOUTUBE_API_KEY` from the process environment. It does **not** load `.env` itself. `.env.example` lists the variables.
+- `config.Settings.from_env()` reads `LOG_LEVEL` and `YOUTUBE_API_KEY` from the process environment, falling back to `.env` in the current folder (via `python-dotenv`, read-only). Terminal values win over the file. `.env.example` lists the variables. Tests must pass their own temporary file and `chdir` away so they never read the real `.env` (see `tests/test_config.py`).
 - `quota.QuotaTracker` must be charged **before** every YouTube API request: `charge("search.list")` and similar. Non-search unit costs are in `quota.UNIT_COSTS`. Add a method there before calling it. Use `ensure_can_afford()` to check a run's estimate before it starts.
 - `youtube.YouTubeClient` takes an injectable `httpx.Client`. Tests pass `httpx.MockTransport` so they never touch the network or spend quota. Keep new API calls testable the same way.
 - Settings and result types are small frozen `@dataclass`es. Pydantic is planned for validating LLM output (FR-13) and is not a dependency yet.
