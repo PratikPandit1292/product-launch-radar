@@ -2,7 +2,7 @@
 
 | # | Risk | L | I | Mitigation |
 |---|---|---|---|---|
-| R1 | Transcript library breaks or is blocked | M | H | Isolated provider, pinned version, CI smoke test, fallback to description and comments, retries with backoff |
+| R1 | Transcript library breaks or is blocked | M | H | Isolated provider, pinned version, manual smoke test (`pytest -m smoke`), fallback to description and comments, retries with backoff |
 | R2 | YouTube quota exhausted | L | M | Two counters (search calls and other units), internal limits, incremental runs, caching. A run uses about 4 to 8 search calls and roughly 50 to 100 other units |
 | R3 | Hindi/Hinglish auto-captions are poor | H | M | Record caption type, lean on comments, report language breakdown, lower accuracy target for Hindi |
 | R4 | Sponsored videos bias results | M | M | Sponsorship flag and separate scores |
