@@ -6,7 +6,7 @@
 |---|---|
 | **Product** | id, name, keywords, launch_date, window_start, window_end, status (`active`/`completed`) |
 | **Run** | id, product_id, started_at, finished_at, search_calls_used, units_used, stats (JSON), status |
-| **Video** | video_id, product_id, title, channel_title, published_at, duration_s, views, likes, comment_count, is_sponsored_hint, transcript_status, comments_status (`ok`/`disabled`/`not_found`/`error`), data_quality, language |
+| **Video** | video_id, product_id, title, channel_title, published_at, duration_s, views, likes, comment_count, is_sponsored_hint, transcript_status (`ok`/`no_captions`/`blocked`/`error`), comments_status (`ok`/`disabled`/`not_found`/`error`), data_quality, language |
 | **Transcript** | video_id, language, caption_type (`manual`/`auto`), text |
 | **Comment** | comment_id, video_id, text, like_count, published_at, language (no author fields, D5) |
 | **Extraction** | id, source_type (`video`/`comment`), source_id, aspects (JSON), overall_sentiment, claims (JSON), red_flags (JSON), model, created_at |
