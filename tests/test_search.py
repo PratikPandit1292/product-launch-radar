@@ -170,3 +170,15 @@ def test_rejects_bad_max_videos() -> None:
     with pytest.raises(ValueError, match="max_videos"):
         collect_videos(_client({}, quota), "P", max_videos=0)
     assert quota.search_calls_used == 0
+
+
+def test_logged_search_failure_does_not_contain_the_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "AIzaSECRET-TEST-KEY-0000000000000000000"
+    http = httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(500)))
+    client = YouTubeClient(secret, QuotaTracker(), http)
+    with caplog.at_level(logging.WARNING, logger="launch_radar.search"):
+        collect_videos(client, "P")
+    assert "Search failed" in caplog.text
+    assert secret not in caplog.text
