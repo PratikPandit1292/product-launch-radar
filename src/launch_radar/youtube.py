@@ -115,7 +115,7 @@ class CommentsResult:
     comments: list[Comment] = field(default_factory=list)
 
 
-def _error_reason(response: httpx.Response) -> str | None:
+def error_reason(response: httpx.Response) -> str | None:
     """The `reason` YouTube puts in an error body, e.g. "commentsDisabled"."""
     try:
         return str(response.json()["error"]["errors"][0]["reason"])
@@ -226,7 +226,7 @@ class YouTubeClient:
             logger.warning("Comments for %s failed: %r", video_id, exc)
             return CommentsResult(video_id, "error")
 
-        if response.status_code == 403 and _error_reason(response) == "commentsDisabled":
+        if response.status_code == 403 and error_reason(response) == "commentsDisabled":
             return CommentsResult(video_id, "disabled")
         if response.status_code == 404:
             return CommentsResult(video_id, "not_found")
