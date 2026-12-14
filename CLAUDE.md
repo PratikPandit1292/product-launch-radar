@@ -18,7 +18,11 @@ pytest                           # all tests (CI)
 pytest tests/test_quota.py::test_unknown_method_is_rejected   # a single test
 pytest --cov=launch_radar        # coverage (target: 70% on core logic, NFR-08)
 pre-commit run --all-files       # ruff --fix plus whitespace, EOF and YAML/TOML checks
+pytest -m smoke                  # real-network smoke tests, run by hand, never in CI
+launch-radar collect "iPhone 17" -k camera   # real M1 run: writes data/runs/<product>/<time>.json
 ```
+
+`launch-radar` (or `python -m launch_radar`) exits 0 on success, 1 when the run fails (quota, YouTube refused, offline) and 2 on usage errors (no key, empty product). It spends real quota, so tests use the fakes in `tests/test_cli.py`.
 
 CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`, on Python 3.13. `ruff format --check` is not enforced. On Windows it reports every file as unformatted because `core.autocrlf` gives the working copy CRLF line endings.
 
