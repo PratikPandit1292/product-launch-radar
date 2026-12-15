@@ -9,7 +9,7 @@
 | **Video** | video_id, product_id, title, channel_title, published_at, duration_s, views, likes, comment_count, is_sponsored_hint, transcript_status (`ok`/`no_captions`/`blocked`/`error`), comments_status (`ok`/`disabled`/`not_found`/`error`), data_quality, language |
 | **Transcript** | video_id, language, caption_type (`manual`/`auto`), text |
 | **Comment** | comment_id, video_id, text, like_count, published_at, language (no author fields, D5) |
-| **Extraction** | id, source_type (`video`/`comment`), source_id, aspects (JSON), overall_sentiment, claims (JSON), red_flags (JSON), model, created_at |
+| **Extraction** | id, source_type (`video`/`comment`), source_id, aspects (JSON), overall_sentiment, claims (JSON), red_flags (JSON), model, prompt_version, created_at |
 | **AspectScore** | product_id, date, aspect, language, group (`all`/`sponsored`/`organic`), positive, neutral, negative |
 | **Alert** | id, product_id, run_id, type, severity, message, evidence_refs, sent_at |
 | **Report** | id, product_id, kind (`weekly`/`final`), period, content, sent_at |
