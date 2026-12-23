@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Product Launch Radar tracks how a product launch is received on YouTube. For each product it collects videos, transcripts and comments over a 28-day window. It then uses an LLM to extract aspects and sentiment, aggregates the results, and sends weekly reports and spike alerts. It is a solo learning and portfolio project, built in milestones M0 to M6 (`docs/05-project/roadmap.md`). Only M0 (scaffold) and part of M1 (Collector) exist in code. Everything else is still only in `docs/`.
+Product Launch Radar tracks how a product launch is received on YouTube. For each product it collects videos, transcripts and comments over a 28-day window. It then uses an LLM to extract aspects and sentiment, aggregates the results, and sends weekly reports and spike alerts. It is a solo learning and portfolio project, built in milestones M0 to M6 (`docs/05-project/roadmap.md`). M0 (scaffold) and M1 (Collector, plus the `launch-radar collect` command) are done. M2 (LLM extraction) is in progress: the extraction form, the evidence fact-checker and text cleaning/chunking exist in code. Everything else is still only in `docs/`.
 
 ## Commands
 
@@ -33,7 +33,9 @@ CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`,
 - `quota.QuotaTracker` must be charged **before** every YouTube API request: `charge("search.list")` and similar. Non-search unit costs are in `quota.UNIT_COSTS`. Add a method there before calling it. Use `ensure_can_afford()` to check a run's estimate before it starts.
 - `youtube.YouTubeClient` takes an injectable `httpx.Client`. Tests pass `httpx.MockTransport` so they never touch the network or spend quota. Keep new API calls testable the same way.
 - `collector.Collector` is the M1 pipeline: purge, quota check, `search.collect_videos`, details, comments, transcripts (via `TranscriptProvider`), grade, then a run file in `data/runs/<product>/`. It reads and writes `cache.JsonCache` (in `data/cache/`). Clock, sleep and timer are injected so tests never wait.
-- Settings and result types are small frozen `@dataclass`es. Pydantic is planned for validating LLM output (FR-13) and is not a dependency yet.
+- `preprocess.clean_text()` (FR-08) removes short `[...]` caption tags in any language, decodes HTML entities and collapses whitespace, and changes nothing else so evidence quotes still match. `preprocess.chunk_text()` (FR-12) cuts long text into overlapping pieces (default 1,200 words, 60 overlap), preferring sentence ends.
+- `extraction` holds the Pydantic form the LLM must fill (FR-13) and `check_evidence()`, which drops items whose quote is not in the source text.
+- Settings and result types are small frozen `@dataclass`es. Pydantic is used only for validating LLM output.
 
 ## Architecture (planned, from `docs/03-design/`)
 
