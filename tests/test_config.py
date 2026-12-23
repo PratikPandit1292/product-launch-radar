@@ -12,6 +12,7 @@ def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("LOG_LEVEL", raising=False)
     monkeypatch.delenv("YOUTUBE_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
 
 
 def write_env(tmp_path: Path, text: str) -> Path:
@@ -24,6 +25,7 @@ def test_defaults() -> None:
     settings = Settings.from_env()
     assert settings.log_level == "INFO"
     assert settings.youtube_api_key == ""
+    assert settings.groq_api_key == ""
 
 
 def test_reads_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -75,3 +77,12 @@ def test_file_does_not_change_the_process_environment(tmp_path: Path) -> None:
     env_file = write_env(tmp_path, "YOUTUBE_API_KEY=from-file\n")
     Settings.from_env(env_file)
     assert "YOUTUBE_API_KEY" not in os.environ
+
+
+def test_reads_groq_key_from_file_and_terminal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env_file = write_env(tmp_path, "GROQ_API_KEY=groq-from-file\n")
+    assert Settings.from_env(env_file).groq_api_key == "groq-from-file"
+    monkeypatch.setenv("GROQ_API_KEY", "groq-from-terminal")
+    assert Settings.from_env(env_file).groq_api_key == "groq-from-terminal"
