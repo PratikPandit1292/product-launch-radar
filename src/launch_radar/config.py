@@ -18,6 +18,7 @@ class Settings:
 
     log_level: str = "INFO"
     youtube_api_key: str = ""
+    groq_api_key: str = ""
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = DEFAULT_ENV_FILE) -> Settings:
@@ -33,4 +34,5 @@ class Settings:
         return cls(
             log_level=(values.get("LOG_LEVEL") or "INFO").upper(),
             youtube_api_key=values.get("YOUTUBE_API_KEY") or "",
+            groq_api_key=values.get("GROQ_API_KEY") or "",
         )
