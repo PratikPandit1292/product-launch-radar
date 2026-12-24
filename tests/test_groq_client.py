@@ -11,6 +11,7 @@ from launch_radar.groq_client import DEFAULT_MODEL, GROQ_URL, GroqClient, parse_
 from launch_radar.llm import (
     Extractor,
     LLMRequestError,
+    ProviderAuthError,
     ProviderUnavailableError,
     RateLimitedError,
     Turn,
@@ -133,7 +134,7 @@ def test_parse_retry_after(value: str | None, expected: float | None) -> None:
 @pytest.mark.parametrize("status", [401, 403])
 def test_rejected_key_says_which_setting_to_check(status: int) -> None:
     client = make_client(lambda request: httpx.Response(status, json=error_body("Invalid API Key")))
-    with pytest.raises(LLMRequestError, match="GROQ_API_KEY"):
+    with pytest.raises(ProviderAuthError, match="GROQ_API_KEY"):
         send(client)
 
 

@@ -36,6 +36,7 @@ import httpx
 from launch_radar.llm import (
     LLMReply,
     LLMRequestError,
+    ProviderAuthError,
     ProviderExhaustedError,
     ProviderUnavailableError,
     RateLimitedError,
@@ -171,7 +172,7 @@ class GeminiClient:
                 wait_s=wait_s if wait_s is not None else error.retry_delay_s,
             )
         if status in (401, 403) or error.is_bad_key:
-            return LLMRequestError(
+            return ProviderAuthError(
                 f"gemini: API key rejected (HTTP {status}); check GEMINI_API_KEY in .env"
             )
         if status >= 500:

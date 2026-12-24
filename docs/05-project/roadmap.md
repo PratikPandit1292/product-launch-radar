@@ -6,7 +6,7 @@
 |---|---|---|---|
 | **M0 Foundation** | Approve docs, repo, CI, pre-commit, templates | 2 days | Green CI on the first PR |
 | **M1 (Checkpoint 0) Collector** | Search, details, comments, transcripts (en/hi), cache, quota counter, one run file | 4 to 5 days | One command produces a dataset for the test product |
-| **M2 (Checkpoint 1) Extraction** | Pydantic schema, LLM comparison (ADR-0004), structured output for one video | 3 to 4 days | Valid JSON with aspects, sentiment, evidence |
+| **M2 (Checkpoint 1) Extraction** | Pydantic schema, LLM comparison (ADR-0004), structured output for one video | 3 to 4 days | Valid JSON with aspects, sentiment, evidence. **Done:** `launch-radar extract` (Gemini main, Groq backup) |
 | **M3 (Checkpoint 2) Aggregation + evaluation** | Comments analysis, aspect merge, aggregation, 100-comment labelled set, accuracy/F1 | 5 to 6 days | Evaluation report with numbers |
 | **M4 (Checkpoint 3) Database + scheduler** | PostgreSQL, run history, APScheduler, 28-day window | 4 to 5 days | Product starts live monitoring and runs on schedule |
 | **M5 (Checkpoint 4) Output** | Email reports, alerts, read-only dashboard | 6 to 8 days | Weekly email, alert email, dashboard working |
