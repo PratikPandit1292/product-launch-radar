@@ -44,7 +44,7 @@ CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`,
 The pipeline runs Scheduler → Collector → Preprocessor → Analyzer (LLM) → Aggregator → Alert engine / Reporter → Notifier, plus a read-only FastAPI + React dashboard. Several pieces are meant to be swappable, so build them behind interfaces from the start:
 
 - `TranscriptProvider`: uses the unofficial `youtube-transcript-api` (ADR-0001). Keep it isolated in one module and pin its version.
-- `LLMClient`: the provider (Groq or Gemini, free tier) is still undecided (ADR-0004).
+- `LLMClient`: Gemini 3.5 Flash-Lite (prompt v2, thinking "low") is the main provider and Groq `gpt-oss-120b` the backup (ADR-0004, provisional until the M3 accuracy test). Results: `docs/04-testing/llm-comparison.md`.
 - Storage `save_*`/`load_*`: a JSON file cache until M4, then PostgreSQL (ADR-0003).
 - `Collector` with a shared `ContentItem` shape: YouTube only in v1 (ADR-0002).
 - `Notifier`: email in v1.
