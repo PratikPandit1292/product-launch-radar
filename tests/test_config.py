@@ -13,6 +13,7 @@ def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("LOG_LEVEL", raising=False)
     monkeypatch.delenv("YOUTUBE_API_KEY", raising=False)
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
 
 def write_env(tmp_path: Path, text: str) -> Path:
@@ -26,6 +27,7 @@ def test_defaults() -> None:
     assert settings.log_level == "INFO"
     assert settings.youtube_api_key == ""
     assert settings.groq_api_key == ""
+    assert settings.gemini_api_key == ""
 
 
 def test_reads_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -86,3 +88,12 @@ def test_reads_groq_key_from_file_and_terminal(
     assert Settings.from_env(env_file).groq_api_key == "groq-from-file"
     monkeypatch.setenv("GROQ_API_KEY", "groq-from-terminal")
     assert Settings.from_env(env_file).groq_api_key == "groq-from-terminal"
+
+
+def test_reads_gemini_key_from_file_and_terminal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env_file = write_env(tmp_path, "GEMINI_API_KEY=gemini-from-file\n")
+    assert Settings.from_env(env_file).gemini_api_key == "gemini-from-file"
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-from-terminal")
+    assert Settings.from_env(env_file).gemini_api_key == "gemini-from-terminal"
