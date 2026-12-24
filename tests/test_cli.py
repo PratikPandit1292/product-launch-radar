@@ -1,7 +1,8 @@
 import io
+import json
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import httpx
@@ -10,6 +11,7 @@ import pytest
 from launch_radar.cli import EXIT_FAILED, EXIT_OK, EXIT_USAGE, build_parser, main
 from launch_radar.collector import RunResult, RunSummary
 from launch_radar.config import Settings
+from launch_radar.extract import ExtractSummary, RunVideos
 from launch_radar.quota import QuotaExceededError
 
 SECRET = "AIzaSECRET-TEST-KEY-0000000000000000000"
@@ -171,3 +173,187 @@ def test_python_dash_m_shows_help() -> None:
     )
     assert result.returncode == 0
     assert "collect" in result.stdout
+
+
+# --- extract -----------------------------------------------------------------------
+
+
+class FakeRunner:
+    def __init__(self, stopped: str = "", error: BaseException | None = None) -> None:
+        self.stopped = stopped
+        self.error = error
+        self.calls: list[tuple[RunVideos, int | None, list[str], bool]] = []
+
+    def run(
+        self,
+        run_videos: RunVideos,
+        *,
+        limit: int | None = None,
+        video_ids: Sequence[str] = (),
+        redo: bool = False,
+    ) -> ExtractSummary:
+        self.calls.append((run_videos, limit, list(video_ids), redo))
+        if self.error is not None:
+            raise self.error
+        return ExtractSummary(
+            product=run_videos.product,
+            run_path=run_videos.run_path,
+            out_dir=Path("data/extractions/phone-x"),
+            counts={
+                "videos_ok": 2,
+                "videos_partial": 1,
+                "videos_already_done": 4,
+                "no_transcript": 5,
+                "not_in_run_file": 1,
+                "pieces_ok": 7,
+                "pieces_failed": 1,
+                "quotes_checked": 50,
+                "quotes_real": 48,
+            },
+            pieces_by_model={"gemini:gemini-3.5-flash-lite": 6, "groq:openai/gpt-oss-120b": 1},
+            failed=["vid00000003 part 2: answer did not fit the form"],
+            stopped=self.stopped,
+            seconds=42.4,
+        )
+
+
+def write_run_file(runs_dir: Path, body: str | None = None) -> Path:
+    folder = runs_dir / "phone-x"
+    folder.mkdir(parents=True)
+    path = folder / "2026-12-24T10-00-00Z.json"
+    record = {"summary": {"product": "Phone X"}, "videos": []}
+    path.write_text(body if body is not None else json.dumps(record), encoding="utf-8")
+    return path
+
+
+def run_extract_cli(
+    argv: list[str],
+    runner: FakeRunner,
+    runs_dir: Path,
+    settings: Settings | None = None,
+) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        argv,
+        load_settings=lambda: settings or Settings(gemini_api_key=SECRET, groq_api_key=SECRET),
+        make_collector=lambda s: FakeCollector(),
+        out=out,
+        err=err,
+        make_runner=lambda s, progress: runner,
+        runs_dir=runs_dir,
+    )
+    output, errors = out.getvalue(), err.getvalue()
+    assert SECRET not in output + errors
+    return code, output, errors
+
+
+def test_extract_parses_its_options() -> None:
+    args = build_parser().parse_args(
+        ["extract", "Phone X", "--limit", "3", "--video", "a", "--video", "b", "--redo"]
+    )
+    assert (args.command, args.limit, args.video_ids, args.redo) == (
+        "extract", 3, ["a", "b"], True
+    )
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["extract", "Phone X", "--limit", "0"])
+
+
+def test_extract_success_uses_the_newest_run_and_prints_summary(tmp_path: Path) -> None:
+    path = write_run_file(tmp_path)
+    runner = FakeRunner()
+    code, out, err = run_extract_cli(
+        ["extract", "  Phone   X ", "--limit", "2", "--video", "v1", "--redo"], runner, tmp_path
+    )
+    assert code == EXIT_OK
+    assert err == ""
+    run_videos, limit, video_ids, redo = runner.calls[0]
+    assert (run_videos.run_path, limit, video_ids, redo) == (path, 2, ["v1"], True)
+    assert "Videos      : 3 extracted (ok 2, partial 1, failed 0), 4 already done" in out
+    assert "5 without transcript, 0 in another language, 1 not in the run file" in out
+    assert "gemini:gemini-3.5-flash-lite 6, groq:openai/gpt-oss-120b 1" in out
+    assert "Quotes real : 48 of 50" in out
+    assert "Failed      : vid00000003 part 2" in out
+
+
+def test_extract_with_an_explicit_run_file(tmp_path: Path) -> None:
+    path = write_run_file(tmp_path / "elsewhere")
+    runner = FakeRunner()
+    code, _, _ = run_extract_cli(["extract", "Phone X", "--run", str(path)], runner, tmp_path)
+    assert code == EXIT_OK
+    assert runner.calls[0][0].run_path == path
+
+
+def test_extract_needs_a_key(tmp_path: Path) -> None:
+    write_run_file(tmp_path)
+    runner = FakeRunner()
+    code, _, err = run_extract_cli(["extract", "Phone X"], runner, tmp_path, Settings())
+    assert code == EXIT_USAGE
+    assert "GEMINI_API_KEY and/or GROQ_API_KEY" in err
+    assert runner.calls == []
+
+
+def test_extract_warns_when_only_the_backup_is_set(tmp_path: Path) -> None:
+    write_run_file(tmp_path)
+    code, _, err = run_extract_cli(
+        ["extract", "Phone X"], FakeRunner(), tmp_path, Settings(groq_api_key=SECRET)
+    )
+    assert code == EXIT_OK
+    assert "only the backup (Groq) is used" in err
+
+
+def test_extract_without_a_run_file_exits_2(tmp_path: Path) -> None:
+    code, _, err = run_extract_cli(["extract", "Phone X"], FakeRunner(), tmp_path)
+    assert code == EXIT_USAGE
+    assert 'launch-radar collect "Phone X"' in err
+    code, _, err = run_extract_cli(
+        ["extract", "Phone X", "--run", str(tmp_path / "nope.json")], FakeRunner(), tmp_path
+    )
+    assert code == EXIT_USAGE
+    assert "nope.json" in err
+
+
+def test_extract_with_a_broken_run_file_exits_1(tmp_path: Path) -> None:
+    write_run_file(tmp_path, body="{broken")
+    code, _, err = run_extract_cli(["extract", "Phone X"], FakeRunner(), tmp_path)
+    assert code == EXIT_FAILED
+    assert "not a readable run file" in err
+
+
+def test_extract_stopped_early_exits_1(tmp_path: Path) -> None:
+    write_run_file(tmp_path)
+    code, out, err = run_extract_cli(
+        ["extract", "Phone X"], FakeRunner(stopped="gemini: used up; groq: used up"), tmp_path
+    )
+    assert code == EXIT_FAILED
+    assert "Quotes real" in out  # the summary is still printed
+    assert "every LLM provider is out: gemini: used up; groq: used up" in err
+
+
+def test_extract_ctrl_c_exits_1(tmp_path: Path) -> None:
+    write_run_file(tmp_path)
+    code, _, err = run_extract_cli(
+        ["extract", "Phone X"], FakeRunner(error=KeyboardInterrupt()), tmp_path
+    )
+    assert code == EXIT_FAILED
+    assert "run again to continue" in err
+
+
+def test_extract_progress_lines_go_to_stdout(tmp_path: Path) -> None:
+    write_run_file(tmp_path)
+    out = io.StringIO()
+
+    class Talking(FakeRunner):
+        def __init__(self, progress: Callable[[str], None]) -> None:
+            super().__init__()
+            progress("[1/1] en vid00000001: ok")
+
+    code = main(
+        ["extract", "Phone X"],
+        load_settings=lambda: Settings(gemini_api_key=SECRET),
+        out=out,
+        err=io.StringIO(),
+        make_runner=lambda s, progress: Talking(progress),
+        runs_dir=tmp_path,
+    )
+    assert code == EXIT_OK
+    assert out.getvalue().startswith("[1/1] en vid00000001: ok\n")

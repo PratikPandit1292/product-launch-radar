@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Product Launch Radar tracks how a product launch is received on YouTube. For each product it collects videos, transcripts and comments over a 28-day window. It then uses an LLM to extract aspects and sentiment, aggregates the results, and sends weekly reports and spike alerts. It is a solo learning and portfolio project, built in milestones M0 to M6 (`docs/05-project/roadmap.md`). M0 (scaffold) and M1 (Collector, plus the `launch-radar collect` command) are done. M2 (LLM extraction) is in progress: the extraction form, the evidence fact-checker and text cleaning/chunking exist in code. Everything else is still only in `docs/`.
+Product Launch Radar tracks how a product launch is received on YouTube. For each product it collects videos, transcripts and comments over a 28-day window. It then uses an LLM to extract aspects and sentiment, aggregates the results, and sends weekly reports and spike alerts. It is a solo learning and portfolio project, built in milestones M0 to M6 (`docs/05-project/roadmap.md`). M0 (scaffold), M1 (Collector, `launch-radar collect`) and M2 (LLM extraction, `launch-radar extract`) are done. Everything from M3 on (comments analysis, aggregation, evaluation) is still only in `docs/`.
 
 ## Commands
 
@@ -20,10 +20,11 @@ pytest --cov=launch_radar        # coverage (target: 70% on core logic, NFR-08)
 pre-commit run --all-files       # ruff --fix plus whitespace, EOF and YAML/TOML checks
 pytest -m smoke                  # real-network smoke tests, run by hand, never in CI
 launch-radar collect "iPhone 17" -k camera   # real M1 run: writes data/runs/<product>/<time>.json
+launch-radar extract "iPhone 17" --limit 3   # real M2 run (free LLM calls): writes data/extractions/<product>/<video_id>.json
 python -m launch_radar.compare               # LLM comparison (spends free Groq/Gemini calls): writes data/eval/compare-<time>/
 ```
 
-`launch-radar` (or `python -m launch_radar`) exits 0 on success, 1 when the run fails (quota, YouTube refused, offline) and 2 on usage errors (no key, empty product). It spends real quota, so tests use the fakes in `tests/test_cli.py`.
+`launch-radar` (or `python -m launch_radar`) exits 0 on success, 1 when the run fails (quota, YouTube refused, offline; for `extract`, every LLM provider ran out) and 2 on usage errors (no key, empty product, no run file to extract from). It spends real quota, so tests use the fakes in `tests/test_cli.py`.
 
 CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`, on Python 3.13. `ruff format --check` is not enforced. On Windows it reports every file as unformatted because `core.autocrlf` gives the working copy CRLF line endings.
 
@@ -37,6 +38,7 @@ CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`,
 - `preprocess.clean_text()` (FR-08) removes short `[...]` caption tags in any language, decodes HTML entities and collapses whitespace, and changes nothing else so evidence quotes still match. `preprocess.chunk_text()` (FR-12) cuts long text into overlapping pieces (default 1,200 words, 60 overlap), preferring sentence ends.
 - `extraction` holds the Pydantic form the LLM must fill (FR-13) and `check_evidence()`, which drops items whose quote is not in the source text.
 - `llm` is the `LLMClient` socket: `call_with_backoff()` waits out short rate limits, stops a provider for the run when its free limit is used up (`ProviderExhaustedError`) and retries server errors 2/4/8 s; `Extractor` re-asks up to 3 times when the answer does not fit the form (FR-13). Provider adapters (`groq_client.GroqClient`, `gemini_client.GeminiClient` on Google's Interactions API) only map one request and its errors, never retry, and keep the key in a header. Prompt wording lives in `prompts.py`: never edit a published version's text (a test pins v1), add a new version and make it `PROMPT_VERSION`. `compare.py` runs every candidate (provider, model, prompt version, thinking) on the same 10 pieces; only its `summary.md` (numbers, no YouTube text) may be copied into `docs/`.
+- `extract.ExtractionRunner` is the M2 pipeline: newest run file, en/hi transcripts, clean, chunk, `FailoverExtractor` (main then backup from ADR-0004: a used-up limit or rejected key (`ProviderAuthError`) drops a provider for the run, a server problem moves only that piece), `check_evidence` per piece, `combine()` into one view per video, then `data/extractions/<product>/<video_id>.json`. Videos already `ok` with the current `PROMPT_VERSION` are skipped (idempotent); files are purged after 30 days like run files.
 - Settings and result types are small frozen `@dataclass`es. Pydantic is used only for validating LLM output.
 
 ## Architecture (planned, from `docs/03-design/`)

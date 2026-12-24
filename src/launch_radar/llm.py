@@ -102,6 +102,10 @@ class LLMRequestError(LLMError):
     """The provider refused the request itself (bad key, too large): retrying won't help."""
 
 
+class ProviderAuthError(LLMRequestError):
+    """The API key was rejected: this provider is unusable for the whole run."""
+
+
 class ProviderExhaustedError(LLMError):
     """The free limit is used up for now: stop using this provider for this run."""
 

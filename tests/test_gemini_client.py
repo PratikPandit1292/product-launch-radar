@@ -17,6 +17,7 @@ from launch_radar.gemini_client import (
 from launch_radar.llm import (
     Extractor,
     LLMRequestError,
+    ProviderAuthError,
     ProviderExhaustedError,
     ProviderUnavailableError,
     RateLimitedError,
@@ -262,7 +263,7 @@ def test_rate_limit_without_any_wait() -> None:
 def test_wrong_key_says_which_setting_to_check() -> None:
     """Real Gemini answers a wrong key with HTTP 400 in its older format (seen 2026-12-24)."""
     client = make_client(lambda request: httpx.Response(400, json=BAD_KEY_BODY))
-    with pytest.raises(LLMRequestError, match="GEMINI_API_KEY"):
+    with pytest.raises(ProviderAuthError, match="GEMINI_API_KEY"):
         send(client)
 
 
@@ -271,7 +272,7 @@ def test_wrong_key_says_which_setting_to_check() -> None:
 )
 def test_auth_errors_say_which_setting_to_check(status: int, code: str) -> None:
     client = make_client(lambda request: httpx.Response(status, json=interactions_error(code)))
-    with pytest.raises(LLMRequestError, match="GEMINI_API_KEY"):
+    with pytest.raises(ProviderAuthError, match="GEMINI_API_KEY"):
         send(client)
 
 

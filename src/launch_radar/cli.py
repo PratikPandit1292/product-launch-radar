@@ -1,9 +1,15 @@
-"""Command line: `launch-radar collect "iPhone 17" -k camera -k battery`.
+"""Command line.
+
+    launch-radar collect "iPhone 17" -k camera -k battery
+    launch-radar extract "iPhone 17" --limit 3
 
 Exit codes (the scheduler at M4 relies on them):
-    0  the run finished and the run file was written
-    1  the run failed: not enough quota, YouTube refused the request, or no connection
-    2  the command was used wrongly: no API key, or an empty product name
+    0  the run finished (collect: the run file was written; extract: every chosen video was
+       handled, even if some pieces failed: they are listed)
+    1  the run failed: not enough quota, YouTube refused the request, no connection, an
+       unreadable run file, or (extract) every LLM provider ran out before the end
+    2  the command was used wrongly: no API key, an empty product name, or (extract) no
+       run file for the product yet
 Error messages are one line and never contain the API key.
 """
 
@@ -12,13 +18,23 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Protocol, TextIO
 
 import httpx
 
 from launch_radar.cache import JsonCache
-from launch_radar.collector import Collector, RunResult
+from launch_radar.collector import DEFAULT_RUNS_DIR, Collector, RunResult
 from launch_radar.config import Settings
+from launch_radar.extract import (
+    MAIN,
+    ExtractSummary,
+    RunVideos,
+    available_providers,
+    default_runner,
+    find_latest_run,
+    load_run_videos,
+)
 from launch_radar.logging_setup import setup_logging
 from launch_radar.quota import QuotaExceededError, QuotaTracker
 from launch_radar.transcripts import YouTubeTranscriptProvider
@@ -33,6 +49,19 @@ class RunsCollection(Protocol):
     """What the CLI needs from a collector, so tests can pass a fake one."""
 
     def collect(self, product_name: str, keywords: Sequence[str] = ()) -> RunResult: ...
+
+
+class ExtractRunning(Protocol):
+    """What the CLI needs from an extraction runner, so tests can pass a fake one."""
+
+    def run(
+        self,
+        run_videos: RunVideos,
+        *,
+        limit: int | None = None,
+        video_ids: Sequence[str] = (),
+        redo: bool = False,
+    ) -> ExtractSummary: ...
 
 
 def default_collector(settings: Settings) -> RunsCollection:
@@ -61,7 +90,35 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="extra search keyword (repeatable), e.g. -k camera -k battery",
     )
+    extract = commands.add_parser(
+        "extract", help="find aspects, sentiment and claims in one product's transcripts (LLM)"
+    )
+    extract.add_argument("product", help='product name, e.g. "iPhone 17"')
+    extract.add_argument(
+        "--limit", type=_positive_int, metavar="N", help="only the first N videos of the run"
+    )
+    extract.add_argument(
+        "--video",
+        dest="video_ids",
+        metavar="VIDEO_ID",
+        action="append",
+        default=[],
+        help="only this video (repeatable)",
+    )
+    extract.add_argument(
+        "--redo", action="store_true", help="extract again even if a video is already done"
+    )
+    extract.add_argument(
+        "--run", type=Path, metavar="PATH", help="run file to use (default: the newest)"
+    )
     return parser
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
 
 
 def print_summary(run: RunResult, out: TextIO) -> None:
@@ -88,12 +145,48 @@ def print_summary(run: RunResult, out: TextIO) -> None:
     )
 
 
+def print_extract_summary(s: ExtractSummary, out: TextIO) -> None:
+    c = s.counts
+    done = sum(c.get(f"videos_{k}", 0) for k in ("ok", "partial", "failed"))
+    print(f"Run file    : {s.run_path}", file=out)
+    print(f"Saved in    : {s.out_dir}", file=out)
+    print(f"Took        : {s.seconds:.0f} s", file=out)
+    print(
+        f"Videos      : {done} extracted (ok {c.get('videos_ok', 0)}, "
+        f"partial {c.get('videos_partial', 0)}, failed {c.get('videos_failed', 0)}), "
+        f"{c.get('videos_already_done', 0)} already done, "
+        f"{c.get('videos_not_done', 0)} not done",
+        file=out,
+    )
+    print(
+        f"Skipped     : {c.get('no_transcript', 0)} without transcript, "
+        f"{c.get('other_language', 0)} in another language"
+        + (f", {c['not_in_run_file']} not in the run file" if c.get("not_in_run_file") else ""),
+        file=out,
+    )
+    models = ", ".join(f"{m} {n}" for m, n in sorted(s.pieces_by_model.items())) or "none"
+    print(
+        f"Pieces      : ok {c.get('pieces_ok', 0)}, failed {c.get('pieces_failed', 0)} "
+        f"(by model: {models})",
+        file=out,
+    )
+    print(
+        f"Quotes real : {c.get('quotes_real', 0)} of {c.get('quotes_checked', 0)} "
+        "(the others were removed)",
+        file=out,
+    )
+    for line in s.failed:
+        print(f"Failed      : {line}", file=out)
+
+
 def main(
     argv: Sequence[str] | None = None,
     load_settings: Callable[[], Settings] = Settings.from_env,
     make_collector: Callable[[Settings], RunsCollection] = default_collector,
     out: TextIO | None = None,
     err: TextIO | None = None,
+    make_runner: Callable[[Settings, Callable[[str], None]], ExtractRunning] = default_runner,
+    runs_dir: Path = DEFAULT_RUNS_DIR,
 ) -> int:
     out = out or sys.stdout
     err = err or sys.stderr
@@ -105,6 +198,8 @@ def main(
     if not product:
         print("Error: product name cannot be empty", file=err)
         return EXIT_USAGE
+    if args.command == "extract":
+        return run_extract(args, product, settings, make_runner, runs_dir, out, err)
     if not settings.youtube_api_key:
         print("Error: YOUTUBE_API_KEY is not set. Add it to .env (see .env.example)", file=err)
         return EXIT_USAGE
@@ -127,4 +222,57 @@ def main(
         return EXIT_FAILED
 
     print_summary(run, out)
+    return EXIT_OK
+
+
+def run_extract(
+    args: argparse.Namespace,
+    product: str,
+    settings: Settings,
+    make_runner: Callable[[Settings, Callable[[str], None]], ExtractRunning],
+    runs_dir: Path,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    providers = available_providers(settings)
+    if not providers:
+        print(
+            "Error: no LLM key is set. Add GEMINI_API_KEY and/or GROQ_API_KEY to .env "
+            "(see .env.example)",
+            file=err,
+        )
+        return EXIT_USAGE
+    if MAIN not in providers:
+        print("Warning: GEMINI_API_KEY is not set, so only the backup (Groq) is used", file=err)
+
+    run_path = args.run or find_latest_run(product, runs_dir)
+    if run_path is None or not run_path.is_file():
+        where = run_path or runs_dir
+        print(
+            f'Error: no run file found ({where}). Run: launch-radar collect "{product}"',
+            file=err,
+        )
+        return EXIT_USAGE
+    try:
+        run_videos = load_run_videos(run_path)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=err)
+        return EXIT_FAILED
+
+    def progress(line: str) -> None:
+        print(line, file=out, flush=True)
+
+    try:
+        summary = make_runner(settings, progress).run(
+            run_videos, limit=args.limit, video_ids=args.video_ids, redo=args.redo
+        )
+    except KeyboardInterrupt:
+        print("Stopped. Finished videos are saved; run again to continue.", file=err)
+        return EXIT_FAILED
+
+    print_extract_summary(summary, out)
+    if summary.stopped:
+        print(f"Error: stopped early, every LLM provider is out: {summary.stopped}", file=err)
+        print("Finished videos are saved; run again later to continue.", file=err)
+        return EXIT_FAILED
     return EXIT_OK

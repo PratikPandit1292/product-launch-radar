@@ -22,6 +22,7 @@ import httpx
 from launch_radar.llm import (
     LLMReply,
     LLMRequestError,
+    ProviderAuthError,
     ProviderUnavailableError,
     RateLimitedError,
     Turn,
@@ -147,7 +148,7 @@ class GroqClient:
                 wait_s=parse_retry_after(response.headers.get("retry-after")),
             )
         if status in (401, 403):
-            return LLMRequestError(
+            return ProviderAuthError(
                 f"groq: API key rejected (HTTP {status}); check GROQ_API_KEY in .env"
             )
         if status == 498 or status >= 500:  # 498: Groq is over capacity
