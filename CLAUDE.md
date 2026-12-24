@@ -20,6 +20,7 @@ pytest --cov=launch_radar        # coverage (target: 70% on core logic, NFR-08)
 pre-commit run --all-files       # ruff --fix plus whitespace, EOF and YAML/TOML checks
 pytest -m smoke                  # real-network smoke tests, run by hand, never in CI
 launch-radar collect "iPhone 17" -k camera   # real M1 run: writes data/runs/<product>/<time>.json
+python -m launch_radar.compare               # LLM comparison (spends free Groq/Gemini calls): writes data/eval/compare-<time>/
 ```
 
 `launch-radar` (or `python -m launch_radar`) exits 0 on success, 1 when the run fails (quota, YouTube refused, offline) and 2 on usage errors (no key, empty product). It spends real quota, so tests use the fakes in `tests/test_cli.py`.
@@ -35,7 +36,7 @@ CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`,
 - `collector.Collector` is the M1 pipeline: purge, quota check, `search.collect_videos`, details, comments, transcripts (via `TranscriptProvider`), grade, then a run file in `data/runs/<product>/`. It reads and writes `cache.JsonCache` (in `data/cache/`). Clock, sleep and timer are injected so tests never wait.
 - `preprocess.clean_text()` (FR-08) removes short `[...]` caption tags in any language, decodes HTML entities and collapses whitespace, and changes nothing else so evidence quotes still match. `preprocess.chunk_text()` (FR-12) cuts long text into overlapping pieces (default 1,200 words, 60 overlap), preferring sentence ends.
 - `extraction` holds the Pydantic form the LLM must fill (FR-13) and `check_evidence()`, which drops items whose quote is not in the source text.
-- `llm` is the `LLMClient` socket: `call_with_backoff()` waits out short rate limits, stops a provider for the run when its free limit is used up (`ProviderExhaustedError`) and retries server errors 2/4/8 s; `Extractor` re-asks up to 3 times when the answer does not fit the form (FR-13). Provider adapters (`groq_client.GroqClient`, `gemini_client.GeminiClient` on Google's Interactions API) only map one request and its errors, never retry, and keep the key in a header. Prompt wording lives in `prompts.py`; bump `PROMPT_VERSION` whenever it changes.
+- `llm` is the `LLMClient` socket: `call_with_backoff()` waits out short rate limits, stops a provider for the run when its free limit is used up (`ProviderExhaustedError`) and retries server errors 2/4/8 s; `Extractor` re-asks up to 3 times when the answer does not fit the form (FR-13). Provider adapters (`groq_client.GroqClient`, `gemini_client.GeminiClient` on Google's Interactions API) only map one request and its errors, never retry, and keep the key in a header. Prompt wording lives in `prompts.py`: never edit a published version's text (a test pins v1), add a new version and make it `PROMPT_VERSION`. `compare.py` runs every candidate (provider, model, prompt version, thinking) on the same 10 pieces; only its `summary.md` (numbers, no YouTube text) may be copied into `docs/`.
 - Settings and result types are small frozen `@dataclass`es. Pydantic is used only for validating LLM output.
 
 ## Architecture (planned, from `docs/03-design/`)

@@ -283,3 +283,23 @@ def test_provider_errors_pass_through() -> None:
     client = FakeClient(RateLimitedError("daily", wait_s=9999.0))
     with pytest.raises(ProviderExhaustedError):
         extractor(client).extract("abc123def45", "text")
+
+
+def test_prompt_version_can_be_chosen() -> None:
+    client = FakeClient(GOOD)
+    outcome = extractor(client, prompt_version="v1").extract("abc123def45", "text")
+    assert outcome.extraction.prompt_version == "v1"
+    system, _ = client.calls[0]
+    assert "Never join separate sentences" not in system
+
+
+def test_newest_prompt_is_the_default() -> None:
+    client = FakeClient(GOOD)
+    extractor(client).extract("abc123def45", "text")
+    system, _ = client.calls[0]
+    assert "Never join separate sentences" in system
+
+
+def test_unknown_prompt_version_is_rejected() -> None:
+    with pytest.raises(ValueError):
+        extractor(FakeClient(), prompt_version="v9")

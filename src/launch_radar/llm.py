@@ -233,6 +233,7 @@ class Extractor:
         sleep: Callable[[float], None] = time.sleep,
         jitter: Callable[[], float] = random.random,
         max_format_retries: int = MAX_FORMAT_RETRIES,
+        prompt_version: str = prompts.PROMPT_VERSION,
     ) -> None:
         if max_format_retries < 0:
             raise ValueError("max_format_retries must be at least 0")
@@ -243,7 +244,8 @@ class Extractor:
         self._jitter = jitter
         self._max_format_retries = max_format_retries
         self._schema = extraction_json_schema()
-        self._system = prompts.build_system_prompt(self._schema)
+        self._system = prompts.build_system_prompt(self._schema, prompt_version)
+        self._prompt_version = prompt_version
 
     def extract(
         self,
@@ -302,7 +304,7 @@ class Extractor:
                 source_id=source_id,
                 result=result,
                 model=f"{reply.provider}:{reply.model}",
-                prompt_version=prompts.PROMPT_VERSION,
+                prompt_version=self._prompt_version,
                 created_at=self._clock(),
             )
             return ExtractionOutcome(extraction, tuple(replies))
