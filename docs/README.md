@@ -58,7 +58,7 @@ docs/
 | D4 | Spike alert rule: negative share of new items today is ≥ 2 standard deviations above the 7-day average, with at least 10 new items; OR any red-flag topic (fake/counterfeit, safety, defect) appears | |
 | D5 | Store no commenter names or IDs (data minimization) | |
 | D6 | Raw API data (titles, comment text, transcripts, metadata) is deleted or refreshed within 30 days of collection. Derived aggregates are kept beyond that only if you accept YouTube's derived-metrics amendment; otherwise they are deleted too. `[VERIFY policy]` | |
-| D7 | LLM provider decided after a 1-day comparison of Groq and Gemini free tiers (ADR-0004) | |
+| D7 | LLM provider decided after a 1-day comparison of Groq and Gemini free tiers (ADR-0004) | Done 2026-12-24: Gemini main, Groq backup (ADR-0004) |
 | D8 | Aspects found in two passes: free-form per video, then merged into 6 to 10 standard aspects per product (ADR-0006) | |
 | D9 | Test coverage target: at least 70% on core logic, CI must be green to merge | |
 | D10 | Single user, no login. Dashboard runs locally or behind a private link | |

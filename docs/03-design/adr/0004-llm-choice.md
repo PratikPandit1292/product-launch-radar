@@ -1,5 +1,12 @@
 # ADR-0004: LLM choice
-**Status:** Open, decide after a comparison `[DRAFT]`
-**Context:** Free tier only. Needs reliable JSON output, usable Hindi, and enough throughput for about 50 videos plus comments in 10 minutes.
-**Decision (process):** Run 10 sample transcripts (5 English, 5 Hindi) and 50 comments through Groq and Gemini free tiers. Compare JSON validity rate, Hindi quality, latency, and rate limits `[VERIFY current free-tier limits]`. Pick one as primary and one as backup, both behind an `LLMClient` interface.
-**Consequences:** Free-tier limits may force slower runs; the system must queue and back off rather than fail.
+**Status:** Accepted on 2026-12-24, provisional until the M3 accuracy test (NFR-10)
+**Context:** Free tier only (NFR-06). Needs reliable JSON output, usable Hindi, quotes copied exactly (so the fact-checker keeps them), and enough throughput for about 50 videos plus comments in 10 minutes (NFR-01). Measured free limits for the user's accounts: Gemini 3.5 Flash-Lite 15 requests/minute, 250K tokens/minute, 500 requests/day; Groq gpt-oss models 10 requests/minute, 8K tokens/minute, 100 requests/day per model.
+**Process:** Six candidates (provider, model, prompt version, thinking level) ran on the same 10 transcript pieces, 5 English and 5 Hindi, with gates and ranking rules fixed before the run. Full numbers and findings: `docs/04-testing/llm-comparison.md`.
+**Decision:**
+
+- **Main:** Gemini `gemini-3.5-flash-lite`, prompt v2, thinking level "low", on the Interactions API with `store: false`. Fewest fake quotes (2% overall, 0% Hindi), fastest (57 s for 10 pieces), 5× Groq's daily headroom.
+- **Backup:** Groq `openai/gpt-oss-120b`, prompt v2. A different company, so one outage or policy change cannot stop both. Most thorough (9.8 topics per piece vs 6.5), but rewrites Hindi quotes more often (14%) and is about 7× slower on the free tier.
+- Both stay behind the `LLMClient` interface. The extract command (M2 step 5) will use the main provider and switch to the backup for the rest of a run when the main one is used up or unavailable (`ProviderExhaustedError`).
+
+**Alternatives:** Groq as main (more topics, but 100 requests/day cannot cover one 50-video run, and more Hindi quotes fail the fact-check); `gpt-oss-20b` (failed the gates); Gemini with default thinking (more topics than "low" but 11% fake Hindi quotes); paid models (break NFR-06).
+**Consequences:** (+) Runs fit the free tier with room to spare, and evidence quotes are almost always exact. (−) The main model finds fewer topics; a prompt v3 that asks for more must be compared again before it replaces v2. (−) Google may use free-tier inputs to improve its products: only public YouTube text is sent, never commenter names (D5), and requests ask the API not to keep the conversation (`store: false`), which does not stop free-tier use for improvement. (−) The 50-comment test was not run here; it moves to M3 with the hand-labelled evaluation set. If M3 shows accuracy under 80% overall or 70% Hindi, this decision is reopened.

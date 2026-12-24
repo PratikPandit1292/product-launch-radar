@@ -17,6 +17,7 @@ No captions, transcripts blocked, comments disabled, invalid API key, quota exce
 - "Good enough" = accuracy ≥ 80% overall and ≥ 70% on Hindi (D1).
 - Faithfulness check: every evidence quote must appear in the source text (automatic test).
 - Re-run the evaluation after any prompt or model change.
+- Choosing between models or prompt versions: `python -m launch_radar.compare` (results and rules in `llm-comparison.md`). The comment test planned for ADR-0004 runs here, on the labelled comments.
 
 ## 7.5 Definition of Done (a change is merged only if)
 - Linked to a requirement ID and an issue
