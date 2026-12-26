@@ -22,6 +22,7 @@ pytest -m smoke                  # real-network smoke tests, run by hand, never 
 launch-radar collect "iPhone 17" -k camera   # real M1 run: writes data/runs/<product>/<time>.json
 launch-radar extract "iPhone 17" --limit 3   # real M2 run (free LLM calls): writes data/extractions/<product>/<video_id>.json
 python -m launch_radar.compare               # LLM comparison (spends free Groq/Gemini calls): writes data/eval/compare-<time>/
+python -m launch_radar.goldset make          # answer-key sheets to label by hand: data/eval/labelling/ (then `save` -> eval/labels/)
 ```
 
 `launch-radar` (or `python -m launch_radar`) exits 0 on success, 1 when the run fails (quota, YouTube refused, offline; for `extract`, every LLM provider ran out) and 2 on usage errors (no key, empty product, no run file to extract from). It spends real quota, so tests use the fakes in `tests/test_cli.py`.
@@ -39,6 +40,7 @@ CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`,
 - `extraction` holds the Pydantic form the LLM must fill (FR-13) and `check_evidence()`, which drops items whose quote is not in the source text.
 - `llm` is the `LLMClient` socket: `call_with_backoff()` waits out short rate limits, stops a provider for the run when its free limit is used up (`ProviderExhaustedError`) and retries server errors 2/4/8 s; `Extractor` re-asks up to 3 times when the answer does not fit the form (FR-13). Provider adapters (`groq_client.GroqClient`, `gemini_client.GeminiClient` on Google's Interactions API) only map one request and its errors, never retry, and keep the key in a header. Prompt wording lives in `prompts.py`: never edit a published version's text (a test pins v1), add a new version and make it `PROMPT_VERSION`. `compare.py` runs every candidate (provider, model, prompt version, thinking) on the same 10 pieces; only its `summary.md` (numbers, no YouTube text) may be copied into `docs/`.
 - `extract.ExtractionRunner` is the M2 pipeline: newest run file, en/hi transcripts, clean, chunk, `FailoverExtractor` (main then backup from ADR-0004: a used-up limit or rejected key (`ProviderAuthError`) drops a provider for the run, a server problem moves only that piece), `check_evidence` per piece, `combine()` into one view per video, then `data/extractions/<product>/<video_id>.json`. Videos already `ok` with the current `PROMPT_VERSION` are skipped (idempotent); files are purged after 30 days like run files.
+- `goldset` builds the answer key (D2): `make` picks 100 comments (60 en / 35 hinglish / 5 hi, fixed seed) and the 10 comparison videos into Excel-friendly sheets in `data/eval/labelling/` (YouTube text, purged 30 days after `make`); `save` validates the labels and writes `eval/labels/*.csv`, which are committed and must never contain comment text or titles.
 - Settings and result types are small frozen `@dataclass`es. Pydantic is used only for validating LLM output.
 
 ## Architecture (planned, from `docs/03-design/`)
