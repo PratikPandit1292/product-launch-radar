@@ -12,7 +12,7 @@ Duration parser, cache key builder, sponsorship rule, relevance filter, text cle
 No captions, transcripts blocked, comments disabled, invalid API key, quota exceeded, empty search results, deleted or private video, LLM invalid JSON (retry then mark failed), LLM timeout, SMTP failure.
 
 ## 7.4 Evaluating LLM output
-- Hand-label **100 comments** (sentiment: positive, neutral, negative), with at least 30 in Hindi or Hinglish, and **10 videos** (overall sentiment plus the top 3 aspects).
+- Hand-label **100 comments** (sentiment: positive, neutral, negative), with at least 30 in Hindi or Hinglish, and **10 videos** (overall sentiment plus the top 3 aspects). Tool: `python -m launch_radar.goldset make` / `save`. Sample: 60 English, 35 Hinglish, 5 Devanagari, products taking turns, fixed random seed; the 10 videos of the LLM comparison. Rules: `labelling-guide.md`. Labels are made before the LLM sees these comments, and stored as IDs plus labels only in `eval/labels/`.
 - Metrics: accuracy and macro F1, plus a confusion matrix, reported overall and per language.
 - "Good enough" = accuracy ≥ 80% overall and ≥ 70% on Hindi (D1).
 - Faithfulness check: every evidence quote must appear in the source text (automatic test).
