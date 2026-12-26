@@ -1,7 +1,16 @@
 import pytest
 
 from launch_radar.extraction import quote_in_source
-from launch_radar.preprocess import Chunk, chunk_text, clean_text
+from launch_radar.preprocess import (
+    Chunk,
+    PreparedComment,
+    chunk_text,
+    clean_text,
+    detect_language,
+    find_duplicates,
+    prepare_run,
+    sponsor_hint,
+)
 
 
 def numbered(count: int) -> str:
@@ -195,3 +204,164 @@ def test_hindi_words_are_never_split() -> None:
 def test_bad_settings_are_rejected(max_words: int, overlap_words: int, min_tail_words: int) -> None:
     with pytest.raises(ValueError):
         chunk_text("some words", max_words, overlap_words, min_tail_words)
+
+
+# --- detect_language ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "language"),
+    [
+        ("The camera is amazing, best phone this year", "en"),
+        ("Nice bro", "en"),
+        ("कैमरा बहुत अच्छा है", "hi"),
+        ("iPhone 17 का कैमरा बहुत अच्छा है", "hi"),  # mixed, but mostly Devanagari
+        ("camera ekdum mast hai bhai", "hinglish"),
+        ("Bhai battery backup kaisa hai?", "hinglish"),
+        ("price ke hisab se ye phone sahi nahi", "hinglish"),
+        ("mai ek din use kiya", "hinglish"),  # two weak Hindi words
+        ("I want to buy it na", "en"),  # one weak word is not enough
+        ("iPhone 17 me hi dekh rhi hu", "hinglish"),  # SMS spellings
+        ("Give me one reason to buy", "en"),
+        ("கேமரா மிகவும் நன்றாக உள்ளது", "other"),  # Tamil
+        ("🔥🔥🔥 ❤️", "other"),  # no letters
+        ("12345 !!!", "other"),
+    ],
+)
+def test_detect_language(text: str, language: str) -> None:
+    assert detect_language(text) == language
+
+
+# --- find_duplicates ---------------------------------------------------------------
+
+SPAM = "Get free iPhone 17 now visit my channel for the giveaway link"
+
+
+def test_near_identical_long_comments_are_merged_keeping_the_most_liked() -> None:
+    texts = [
+        SPAM,
+        "The battery lasts two full days for me, very happy",
+        SPAM.lower() + "!!",  # small edits still match
+        "get free iphone 17 now   visit my channel for the giveaway link.",
+    ]
+    likes = [1, 9, 5, 5]
+    assert find_duplicates(texts, likes) == {0: 2, 3: 2}  # tie on likes: first one kept
+
+
+def test_short_repeats_are_real_opinions_and_kept() -> None:
+    assert find_duplicates(["nice video", "nice video", "Nice video!"], [0, 0, 0]) == {}
+    trend = "Watching on my iPhone 17 black 🖤 🖤 🖤"  # emoji are not words
+    assert find_duplicates([trend, trend], [0, 0]) == {}
+
+
+def test_different_long_comments_are_not_merged() -> None:
+    texts = [
+        "The camera is great in daylight but weak at night",
+        "The battery is great in the morning but drains at night",
+    ]
+    assert find_duplicates(texts, [0, 0]) == {}
+
+
+def test_duplicates_are_grouped_and_work_for_hindi() -> None:
+    hindi = "भाई इस फोन का कैमरा बहुत ही शानदार है सच में"
+    texts = [hindi, hindi + " !", hindi + " !!", "something else entirely different here today"]
+    assert find_duplicates(texts, [0, 3, 1, 0]) == {0: 1, 2: 1}
+
+
+def test_find_duplicates_checks_its_input() -> None:
+    assert find_duplicates([], []) == {}
+    assert find_duplicates([SPAM], [0]) == {}
+    with pytest.raises(ValueError):
+        find_duplicates(["a"], [])
+
+
+# --- sponsor_hint ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("title", "description", "hint"),
+    [
+        ("iPhone 17 review #ad", "", "#ad"),
+        ("Review", "This video is sponsored by Acme.", "sponsored"),
+        ("Review", "Includes PAID PROMOTION", "paid promotion"),
+        ("Review", "Phone was gifted by the brand", "gifted"),
+        ("Review", "Made in partnership with Acme", "partnership"),
+        ("Review", "First line\n#Sponsored", "#sponsored"),
+        ("My #adventure trip", "", ""),  # whole words only
+        ("Review", "This video is NOT sponsored", ""),
+        ("Review", "No sponsorship, my own money", ""),
+        ("Review", "Non-sponsored honest review", ""),
+        ("Review", "For collab and partnership enquiries: me@mail.com", ""),
+        ("Review", "Business contact for sponsored videos", ""),
+        ("Review", "", ""),
+    ],
+)
+def test_sponsor_hint(title: str, description: str, hint: str) -> None:
+    assert sponsor_hint(title, description) == hint
+
+
+# --- prepare_run -------------------------------------------------------------------
+
+
+def comment(comment_id: str, text: str, likes: int = 0) -> dict[str, object]:
+    return {
+        "comment_id": comment_id,
+        "video_id": "ignored",
+        "text": text,
+        "like_count": likes,
+        "published_at": "2026-12-20T10:00:00Z",
+    }
+
+
+def test_prepare_run_filters_labels_and_counts() -> None:
+    run = {
+        "videos": [
+            {
+                "details": {"video_id": "v1", "title": "Review #ad", "description": ""},
+                "comments": {
+                    "comments": [
+                        comment("c1", "Great camera, love it &amp; the battery"),
+                        comment("c2", "camera mast hai bhai"),
+                        comment("c3", "कैमरा बहुत अच्छा है"),
+                        comment("c4", "🔥🔥"),
+                        comment("c5", "[Music]"),
+                        comment("c6", SPAM, likes=2),
+                    ]
+                },
+            },
+            {
+                "details": {"video_id": "v2", "title": "Review", "description": None},
+                "comments": {"comments": [comment("c7", SPAM, likes=7), comment("c1", "again")]},
+            },
+            {"details": {"video_id": "v3"}, "comments": None},
+        ]
+    }
+    prepared = prepare_run(run)
+    assert [c.comment_id for c in prepared.comments] == ["c1", "c2", "c3", "c7"]
+    first = prepared.comments[0]
+    assert first == PreparedComment(
+        "c1", "v1", "Great camera, love it & the battery", 0, "2026-12-20T10:00:00Z", "en"
+    )
+    assert [c.language for c in prepared.comments] == ["en", "hinglish", "hi", "en"]
+    assert prepared.comments[3].copies == 1
+    assert prepared.comments[3].video_id == "v2"
+    assert prepared.sponsor_hints == {"v1": "#ad"}
+    assert prepared.counts == {
+        "videos": 3,
+        "comments": 8,
+        "repeated_id": 1,
+        "empty": 1,
+        "lang_en": 3,
+        "lang_hinglish": 1,
+        "lang_hi": 1,
+        "lang_other": 1,
+        "duplicates_removed": 1,
+        "kept": 4,
+        "sponsored_videos": 1,
+    }
+
+
+def test_prepare_run_with_no_videos() -> None:
+    prepared = prepare_run({})
+    assert prepared.comments == [] and prepared.sponsor_hints == {}
+    assert prepared.counts == {"duplicates_removed": 0, "kept": 0, "sponsored_videos": 0}
