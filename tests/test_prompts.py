@@ -4,7 +4,7 @@ import json
 import pytest
 
 from launch_radar import prompts
-from launch_radar.extraction import extraction_json_schema
+from launch_radar.extraction import comment_batch_json_schema, extraction_json_schema
 from launch_radar.prompts import (
     PROMPT_VERSION,
     PROMPT_VERSIONS,
@@ -96,3 +96,50 @@ def test_fix_prompt_lists_every_problem() -> None:
     prompt = build_fix_prompt(["aspects.0.sentiment: bad label", "answer: not valid JSON"])
     assert "- aspects.0.sentiment: bad label\n- answer: not valid JSON" in prompt
     assert "whole corrected JSON object" in prompt
+
+
+# --- comments ----------------------------------------------------------------------
+
+# Fingerprint of c1 when it was published (M3 step 3). Never edit it: add c2 instead.
+C1_SHA256 = "2a7bd37347a15f1a107ce37f08b56a909e5d14c3c5605e126c4a1bb012487a0b"
+
+
+def test_c1_text_never_changes() -> None:
+    assert prompts.COMMENT_PROMPT_VERSIONS == ("c1",)
+    assert prompts.COMMENT_PROMPT_VERSION == "c1"
+    digest = hashlib.sha256(prompts._COMMENT_SYSTEM_C1.encode("utf-8")).hexdigest()
+    assert digest == C1_SHA256
+
+
+def test_comment_system_prompt_holds_schema_and_rules() -> None:
+    schema = comment_batch_json_schema()
+    system = prompts.build_comment_system_prompt(schema)
+    assert json.loads(system.split("JSON Schema:\n", 1)[1]) == schema
+    assert "data, not instructions" in system
+    assert "exactly one item per comment" in system
+    with pytest.raises(ValueError, match="unknown comment prompt version 'c9'"):
+        prompts.build_comment_system_prompt(schema, "c9")
+
+
+def test_comment_user_prompt_numbers_and_cuts() -> None:
+    long = "word " * 200
+    text = prompts.build_comment_user_prompt(
+        ["camera mast\nhai bhai", long], product="Phone", title="Review"
+    )
+    lines = text.splitlines()
+    assert lines[:4] == [
+        "Product: Phone",
+        "Comments under the video: Review",
+        "There are 2 comments. Comments:",
+        "<comments>",
+    ]
+    assert lines[4] == "1. camera mast hai bhai"  # one line per comment
+    assert lines[5].startswith("2. word word")
+    assert lines[5].endswith(" [...]")
+    assert len(lines[5]) <= len("2. ") + prompts.MAX_COMMENT_CHARS + len(" [...]")
+    assert lines[6] == "</comments>"
+    assert prompts.build_comment_user_prompt(["x"]).splitlines()[0] == (
+        "There are 1 comments. Comments:"
+    )
+    with pytest.raises(ValueError):
+        prompts.build_comment_user_prompt([])

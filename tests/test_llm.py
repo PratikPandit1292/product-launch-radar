@@ -4,17 +4,21 @@ from typing import Any
 
 import pytest
 
-from launch_radar.extraction import VideoExtraction
+from launch_radar.extraction import ExtractionFormatError, VideoExtraction
 from launch_radar.llm import (
+    AllProvidersDownError,
     ExtractionFailedError,
     Extractor,
+    Failover,
     LLMReply,
     LLMRequestError,
     Pacer,
+    ProviderAuthError,
     ProviderExhaustedError,
     ProviderUnavailableError,
     RateLimitedError,
     Turn,
+    ask_until_valid,
     call_with_backoff,
 )
 from launch_radar.prompts import PROMPT_VERSION
@@ -303,3 +307,53 @@ def test_newest_prompt_is_the_default() -> None:
 def test_unknown_prompt_version_is_rejected() -> None:
     with pytest.raises(ValueError):
         extractor(FakeClient(), prompt_version="v9")
+
+
+# --- shared pieces: ask_until_valid and Failover ------------------------------------
+
+
+def test_ask_until_valid_uses_any_parser() -> None:
+    def parse(text: str) -> int:
+        if not text.isdigit():
+            raise ExtractionFormatError([f"'{text}' is not a number"])
+        return int(text)
+
+    client = FakeClient("abc", "42")
+    value, replies = ask_until_valid(
+        client, "system", {}, "question", parse, source_id="s1", sleep=Sleeps()
+    )
+    assert value == 42
+    assert len(replies) == 2
+    assert "'abc' is not a number" in client.calls[1][1][-1].text  # the problem went back
+
+    with pytest.raises(ExtractionFailedError, match="after 2 tries"):
+        ask_until_valid(
+            FakeClient("a", "b"), "s", {}, "q", parse, source_id="s2", max_format_retries=1,
+            sleep=Sleeps(),
+        )
+
+
+def test_failover_rules() -> None:
+    calls: list[str] = []
+
+    def task(name: str) -> str:
+        calls.append(name)
+        if name == "main":
+            raise ProviderExhaustedError("main used up")
+        return f"done by {name}"
+
+    failover = Failover([("main", "main"), ("backup", "backup")])
+    assert failover.call("x", task) == "done by backup"
+    assert failover.call("y", task) == "done by backup"
+    assert calls == ["main", "backup", "backup"]  # main never asked again
+
+    down = Failover([("a", "a")])
+    with pytest.raises(AllProvidersDownError, match="used up"):
+        down.call("z", lambda w: (_ for _ in ()).throw(ProviderAuthError("key used up")))
+
+    busy = Failover([("a", "a"), ("b", "b")])
+    with pytest.raises(ProviderUnavailableError):
+        busy.call("z", lambda w: (_ for _ in ()).throw(ProviderUnavailableError("busy")))
+
+    with pytest.raises(ValueError):
+        Failover([])

@@ -11,8 +11,10 @@ from launch_radar.extraction import (
     ExtractionFormatError,
     VideoExtraction,
     check_evidence,
+    comment_batch_json_schema,
     extraction_json_schema,
     normalize,
+    parse_comment_batch,
     parse_extraction,
     quote_in_source,
 )
@@ -276,3 +278,59 @@ def test_all_quotes_real_gives_zero_fake_ratio() -> None:
     report = check_evidence(parse_extraction(json.dumps(answer())), SOURCE)
     assert (report.checked, report.verified, report.dropped) == (4, 4, [])
     assert report.fake_ratio == 0.0
+
+
+# --- comment batches (M3) ----------------------------------------------------------
+
+
+def batch_answer(*numbers: int, **extra: Any) -> str:
+    items = [{"n": n, "sentiment": "positive", **extra} for n in numbers]
+    return json.dumps({"items": items})
+
+
+def test_comment_batch_is_read_and_sorted() -> None:
+    answer = json.dumps(
+        {
+            "items": [
+                {"n": 2, "sentiment": "negative", "red_flag": "defect"},
+                {"n": 1, "sentiment": "positive",
+                 "aspects": [{"name": " Camera  Quality ", "sentiment": "positive"}]},
+            ]
+        }
+    )
+    batch = parse_comment_batch(f"```json\n{answer}\n```", 2)
+    assert [i.n for i in batch.items] == [1, 2]
+    assert batch.items[0].aspects[0].name == "camera quality"
+    assert batch.items[0].red_flag is None
+    assert batch.items[1].red_flag == "defect"
+
+
+def test_comment_batch_numbers_are_checked() -> None:
+    with pytest.raises(ExtractionFormatError) as caught:
+        parse_comment_batch(batch_answer(1, 2, 2, 5), 4)
+    assert caught.value.problems == [
+        "items: missing comment number(s) 3, 4",
+        "items: number(s) 5 do not exist (there are 4 comments)",
+        "items: number(s) 2 appear more than once",
+    ]
+
+
+def test_comment_batch_form_problems_are_listed() -> None:
+    with pytest.raises(ExtractionFormatError) as caught:
+        parse_comment_batch(json.dumps({"items": [{"n": 1, "sentiment": "great"}]}), 1)
+    assert "items.0.sentiment" in caught.value.problems[0]
+    with pytest.raises(ExtractionFormatError):
+        parse_comment_batch("not json", 1)
+
+
+
+def test_comment_batch_keeps_the_first_three_topics() -> None:
+    too_many = [{"name": f"t{i}", "sentiment": "neutral"} for i in range(5)]
+    batch = parse_comment_batch(batch_answer(1, aspects=too_many), 1)
+    assert [a.name for a in batch.items[0].aspects] == ["t0", "t1", "t2"]
+
+
+def test_comment_schema_carries_the_rules() -> None:
+    schema = json.dumps(comment_batch_json_schema())
+    assert "nice video bro" in schema
+    assert "paisa barbaad" in schema

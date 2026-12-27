@@ -10,6 +10,7 @@ import pytest
 
 from launch_radar.cli import EXIT_FAILED, EXIT_OK, EXIT_USAGE, build_parser, main
 from launch_radar.collector import RunResult, RunSummary
+from launch_radar.comments import CommentSummary, RunComments
 from launch_radar.config import Settings
 from launch_radar.extract import ExtractSummary, RunVideos
 from launch_radar.quota import QuotaExceededError
@@ -357,3 +358,135 @@ def test_extract_progress_lines_go_to_stdout(tmp_path: Path) -> None:
     )
     assert code == EXIT_OK
     assert out.getvalue().startswith("[1/1] en vid00000001: ok\n")
+
+
+# --- comments ----------------------------------------------------------------------
+
+
+class FakeCommentRunner:
+    def __init__(self, stopped: str = "", error: BaseException | None = None) -> None:
+        self.stopped = stopped
+        self.error = error
+        self.calls: list[tuple[RunComments, int | None, bool]] = []
+
+    def run(
+        self, source: RunComments, *, limit: int | None = None, redo: bool = False
+    ) -> CommentSummary:
+        self.calls.append((source, limit, redo))
+        if self.error is not None:
+            raise self.error
+        return CommentSummary(
+            product=source.product,
+            run_path=source.run_path,
+            out_dir=Path("data/extractions/phone-x"),
+            counts={
+                "prep_kept": 120,
+                "prep_lang_other": 7,
+                "prep_duplicates_removed": 3,
+                "videos_ok": 2,
+                "videos_already_done": 1,
+                "comments_ok": 98,
+                "comments_failed": 2,
+                "comments_already_done": 20,
+                "sentiment_positive": 60,
+                "sentiment_neutral": 30,
+                "sentiment_negative": 8,
+                "red_flags": 1,
+                "batches_ok": 3,
+                "batches_failed": 1,
+            },
+            batches_by_model={"gemini:gemini-3.5-flash-lite": 3},
+            failed=["vid00000002 (2 comments): answer did not fit the form"],
+            stopped=self.stopped,
+            seconds=31.0,
+        )
+
+
+def run_comments_cli(
+    argv: list[str], runner: FakeCommentRunner, runs_dir: Path,
+    settings: Settings | None = None,
+) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        argv,
+        load_settings=lambda: settings or Settings(gemini_api_key=SECRET),
+        out=out,
+        err=err,
+        runs_dir=runs_dir,
+        make_comment_runner=lambda s, progress: runner,
+    )
+    output, errors = out.getvalue(), err.getvalue()
+    assert SECRET not in output + errors
+    return code, output, errors
+
+
+def test_comments_success_prints_summary(tmp_path: Path) -> None:
+    path = write_run_file(tmp_path)
+    runner = FakeCommentRunner()
+    code, out, err = run_comments_cli(
+        ["comments", "Phone X", "--limit", "2", "--redo"], runner, tmp_path
+    )
+    assert (code, err) == (EXIT_OK, "")
+    source, limit, redo = runner.calls[0]
+    assert (source.run_path, source.product, limit, redo) == (path, "Phone X", 2, True)
+    assert "Prepared    : 120 comments to label (7 in other languages and 3 copies left out)" in out
+    assert "Videos      : 2 labelled (ok 2, partial 0, failed 0), 1 already done" in out
+    assert "Comments    : 98 labelled, 2 failed, 20 already done" in out
+    assert "positive 60, neutral 30, negative 8, red flags 1" in out
+    assert "Batches     : ok 3, failed 1 (by model: gemini:gemini-3.5-flash-lite 3)" in out
+    assert "Failed      : vid00000002 (2 comments)" in out
+
+
+def test_comments_usage_errors(tmp_path: Path) -> None:
+    code, _, err = run_comments_cli(["comments", "Phone X"], FakeCommentRunner(), tmp_path)
+    assert code == EXIT_USAGE
+    assert 'launch-radar collect "Phone X"' in err
+    write_run_file(tmp_path)
+    code, _, err = run_comments_cli(
+        ["comments", "Phone X"], FakeCommentRunner(), tmp_path, Settings()
+    )
+    assert code == EXIT_USAGE
+    assert "no LLM key" in err
+
+
+def test_comments_failures_exit_1(tmp_path: Path) -> None:
+    write_run_file(tmp_path, body="{")
+    code, _, err = run_comments_cli(["comments", "Phone X"], FakeCommentRunner(), tmp_path)
+    assert code == EXIT_FAILED
+    assert "not a readable run file" in err
+
+    good = tmp_path / "good"
+    write_run_file(good)
+    code, out, err = run_comments_cli(
+        ["comments", "Phone X"], FakeCommentRunner(stopped="all used up"), good
+    )
+    assert code == EXIT_FAILED
+    assert "Sentiment" in out
+    assert "every LLM provider is out: all used up" in err
+
+    code, _, err = run_comments_cli(
+        ["comments", "Phone X"], FakeCommentRunner(error=KeyboardInterrupt()), good
+    )
+    assert code == EXIT_FAILED
+    assert "run again to continue" in err
+
+
+def test_comments_progress_goes_to_stdout(tmp_path: Path) -> None:
+    write_run_file(tmp_path)
+    out = io.StringIO()
+
+    class Talking(FakeCommentRunner):
+        def __init__(self, progress: Callable[[str], None]) -> None:
+            super().__init__()
+            progress("[1/1] v1: ok")
+
+    code = main(
+        ["comments", "Phone X"],
+        load_settings=lambda: Settings(groq_api_key=SECRET),
+        out=out,
+        err=io.StringIO(),
+        runs_dir=tmp_path,
+        make_comment_runner=lambda s, progress: Talking(progress),
+    )
+    assert code == EXIT_OK
+    assert out.getvalue().startswith("[1/1] v1: ok\n")
