@@ -6,8 +6,11 @@
 - `call_with_backoff()`: what to do when a call fails. A short "slow down" is waited out;
   a long one (the free limit is used up) stops this provider for the run, because the
   project never pays and never sleeps for hours (NFR-06). Server errors get 2, 4, 8 s waits.
-- `Extractor`: sends one piece of text, checks the answer against the form and, if it does
-  not fit, sends the problems back, up to 3 times (FR-13).
+- `ask_until_valid()`: sends one request, checks the answer with a parser and, if it does
+  not fit, sends the problems back, up to 3 times (FR-13). Shared by transcripts and
+  comments.
+- `Extractor`: one transcript piece through `ask_until_valid()` with the video form.
+- `Failover`: main provider first, backup second (ADR-0004), for any kind of worker.
 
 Failures raise an `LLMError`; the caller logs it and moves on (NFR-04).
 """
@@ -17,10 +20,10 @@ from __future__ import annotations
 import logging
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal, Protocol
+from typing import Any, Generic, Literal, Protocol, TypeVar
 
 from launch_radar import prompts
 from launch_radar.extraction import (
@@ -31,6 +34,9 @@ from launch_radar.extraction import (
 )
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+W = TypeVar("W")
 
 MAX_FORMAT_RETRIES = 3  # FR-13: up to 3 retries after the first answer
 MAX_ATTEMPTS = 4  # tries per call when rate-limited or the server fails
@@ -197,6 +203,92 @@ def _backoff(attempt: int, jitter: Callable[[], float]) -> float:
     return float(BACKOFF_BASE_S * 2 ** (attempt - 1) + jitter())
 
 
+# --- asking until the answer fits ------------------------------------------------
+
+
+def ask_until_valid(
+    client: LLMClient,
+    system: str,
+    schema: dict[str, Any],
+    user: str,
+    parse: Callable[[str], T],
+    *,
+    source_id: str,
+    pacer: Pacer | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    jitter: Callable[[], float] = random.random,
+    max_format_retries: int = MAX_FORMAT_RETRIES,
+) -> tuple[T, tuple[LLMReply, ...]]:
+    """Ask once; if `parse` raises `ExtractionFormatError`, send its problems back and ask
+    again, up to `max_format_retries` more times (FR-13). Returns the parsed answer and every
+    reply it took; raises `ExtractionFailedError` if it never fits."""
+    turns = [Turn("user", user)]
+    replies: list[LLMReply] = []
+    problems: list[str] = []
+    for _ in range(1 + max_format_retries):
+        reply = call_with_backoff(
+            client, system, turns, schema, pacer=pacer, sleep=sleep, jitter=jitter
+        )
+        replies.append(reply)
+        try:
+            return parse(reply.text), tuple(replies)
+        except ExtractionFormatError as exc:
+            problems = exc.problems
+            logger.warning(
+                "%s: answer did not fit the form (try %d): %s",
+                source_id,
+                len(replies),
+                "; ".join(problems),
+            )
+            turns = [
+                *turns,
+                Turn("assistant", reply.text),
+                Turn("user", prompts.build_fix_prompt(problems)),
+            ]
+    raise ExtractionFailedError(source_id, problems, len(replies))
+
+
+# --- main provider first, backup second (ADR-0004) --------------------------------
+
+
+class AllProvidersDownError(LLMError):
+    """Every provider is used up or has a rejected key: nothing more can be done this run."""
+
+
+class Failover(Generic[W]):
+    """Runs a task with the first usable provider's worker (an `Extractor`, a comment
+    classifier, ...).
+
+    - Free limit used up, or key rejected: that provider is not used again this run.
+    - Server problem (after its own retries): only this task moves to the next provider.
+    - Answer never fits the form, or the request is refused: the error is raised (no failover).
+    """
+
+    def __init__(self, workers: Sequence[tuple[str, W]]) -> None:
+        if not workers:
+            raise ValueError("at least one provider is needed")
+        self._workers = list(workers)
+        self._down: dict[str, str] = {}
+
+    def call(self, source_id: str, task: Callable[[W], T]) -> T:
+        unavailable: ProviderUnavailableError | None = None
+        for name, worker in self._workers:
+            if name in self._down:
+                continue
+            try:
+                return task(worker)
+            except (ProviderExhaustedError, ProviderAuthError) as exc:
+                self._down[name] = str(exc)
+                logger.warning("%s; not using %s again in this run", exc, name)
+            except ProviderUnavailableError as exc:
+                unavailable = exc
+                logger.warning("%s: %s; trying the next provider for this task", source_id, exc)
+        if len(self._down) == len(self._workers):
+            raise AllProvidersDownError("; ".join(self._down.values()))
+        assert unavailable is not None  # every provider was either down or unavailable
+        raise unavailable
+
+
 # --- extraction --------------------------------------------------------------------
 
 
@@ -266,50 +358,27 @@ class Extractor:
         The evidence quotes are not checked here: the caller runs
         `extraction.check_evidence()` against the same text.
         """
-        turns = [
-            Turn(
-                "user",
-                prompts.build_user_prompt(
-                    text, product=product, title=title, part=part, parts=parts
-                ),
-            )
-        ]
-        replies: list[LLMReply] = []
-        problems: list[str] = []
-        for _ in range(1 + self._max_format_retries):
-            reply = call_with_backoff(
-                self._client,
-                self._system,
-                turns,
-                self._schema,
-                pacer=self._pacer,
-                sleep=self._sleep,
-                jitter=self._jitter,
-            )
-            replies.append(reply)
-            try:
-                result = parse_extraction(reply.text)
-            except ExtractionFormatError as exc:
-                problems = exc.problems
-                logger.warning(
-                    "%s: answer did not fit the form (try %d): %s",
-                    source_id,
-                    len(replies),
-                    "; ".join(problems),
-                )
-                turns = [
-                    *turns,
-                    Turn("assistant", reply.text),
-                    Turn("user", prompts.build_fix_prompt(problems)),
-                ]
-                continue
-            extraction = Extraction(
-                source_type="video",
-                source_id=source_id,
-                result=result,
-                model=f"{reply.provider}:{reply.model}",
-                prompt_version=self._prompt_version,
-                created_at=self._clock(),
-            )
-            return ExtractionOutcome(extraction, tuple(replies))
-        raise ExtractionFailedError(source_id, problems, len(replies))
+        user = prompts.build_user_prompt(
+            text, product=product, title=title, part=part, parts=parts
+        )
+        result, replies = ask_until_valid(
+            self._client,
+            self._system,
+            self._schema,
+            user,
+            parse_extraction,
+            source_id=source_id,
+            pacer=self._pacer,
+            sleep=self._sleep,
+            jitter=self._jitter,
+            max_format_retries=self._max_format_retries,
+        )
+        extraction = Extraction(
+            source_type="video",
+            source_id=source_id,
+            result=result,
+            model=f"{replies[-1].provider}:{replies[-1].model}",
+            prompt_version=self._prompt_version,
+            created_at=self._clock(),
+        )
+        return ExtractionOutcome(extraction, replies)

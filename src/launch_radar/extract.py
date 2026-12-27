@@ -41,14 +41,13 @@ from launch_radar.extraction import (
 from launch_radar.gemini_client import GeminiClient, ThinkingLevel
 from launch_radar.groq_client import GroqClient
 from launch_radar.llm import (
+    AllProvidersDownError,
     ExtractionFailedError,
     ExtractionOutcome,
     Extractor,
+    Failover,
     LLMClient,
     LLMError,
-    ProviderAuthError,
-    ProviderExhaustedError,
-    ProviderUnavailableError,
 )
 from launch_radar.preprocess import chunk_text, clean_text
 
@@ -155,45 +154,21 @@ def load_run_videos(path: Path) -> RunVideos:
 # --- main provider first, backup second --------------------------------------------
 
 
-class AllProvidersDownError(LLMError):
-    """Every provider is used up or has a rejected key: nothing more can be done this run."""
-
-
 class FailoverExtractor:
-    """Tries the providers in order (ADR-0004).
-
-    - Free limit used up, or key rejected: that provider is not used again this run.
-    - Server problem (after its own retries): only this piece moves to the next provider.
-    - Answer never fits the form, or the request is refused: the piece fails (no failover).
-    """
+    """Transcript pieces through `llm.Failover` (ADR-0004): see there for the rules."""
 
     def __init__(self, extractors: Sequence[tuple[str, Extractor]]) -> None:
-        if not extractors:
-            raise ValueError("at least one provider is needed")
-        self._extractors = list(extractors)
-        self._down: dict[str, str] = {}
+        self._failover = Failover(extractors)
 
     def extract(
         self, source_id: str, text: str, *, product: str, title: str, part: int, parts: int
     ) -> ExtractionOutcome:
-        unavailable: ProviderUnavailableError | None = None
-        for name, extractor in self._extractors:
-            if name in self._down:
-                continue
-            try:
-                return extractor.extract(
-                    source_id, text, product=product, title=title, part=part, parts=parts
-                )
-            except (ProviderExhaustedError, ProviderAuthError) as exc:
-                self._down[name] = str(exc)
-                logger.warning("%s; not using %s again in this run", exc, name)
-            except ProviderUnavailableError as exc:
-                unavailable = exc
-                logger.warning("%s: %s; trying the next provider for this piece", source_id, exc)
-        if len(self._down) == len(self._extractors):
-            raise AllProvidersDownError("; ".join(self._down.values()))
-        assert unavailable is not None  # every provider was either down or unavailable
-        raise unavailable
+        return self._failover.call(
+            source_id,
+            lambda extractor: extractor.extract(
+                source_id, text, product=product, title=title, part=part, parts=parts
+            ),
+        )
 
 
 # --- combining pieces --------------------------------------------------------------
