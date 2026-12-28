@@ -3,7 +3,9 @@
 Written by `python -m launch_radar.goldset save` from the hand-labelled sheets
 (how to label: `docs/04-testing/labelling-guide.md`).
 
-- `comments.csv`: `comment_id, video_id, product, language, label`
+- `comments.csv`: `comment_id, video_id, product, language, label` and, after the blind
+  re-check (`python -m launch_radar.recheck save`), `first_label`: the original label, kept
+  so both passes stay on record. `label` is the one used for scoring.
 - `videos.csv`: `video_id, product, language, overall, topic_1, topic_2, topic_3`
 
 These files hold **IDs and labels only, never comment text or titles**, so they can be

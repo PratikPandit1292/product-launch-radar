@@ -45,6 +45,36 @@ Hinglish works the same way:
 | kal hi liya, ab tak sahi chal raha hai | positive |
 | iPhone 16 se 17 lena chahiye kya? | neutral |
 
+## Re-check (blind, all comments)
+
+The first accuracy run showed labels that depart from this guide (`evaluation.md`). So every
+answer-key comment is labelled a second time, **blind**:
+
+1. `python -m launch_radar.recheck make` writes `data\eval\recheck\comments.csv`, with
+   **all** comments in a new order, an empty `label` column, and no first label or AI answer.
+   You re-check all of them, not only the ones the AI got "wrong", so the key is not steered
+   towards the AI.
+2. Label every row by the rules on this page (same Excel steps as above). Don't look at your
+   old sheet, the AI's answers or `mistakes.md` while you label.
+3. `python -m launch_radar.recheck save` needs every row labelled. Your new label becomes
+   `label`, and the first one is kept in `first_label`. It prints how often you agreed with
+   yourself, what changed, and the first accuracy run re-scored with the new labels.
+
+**Quick check:** the rules above, in short. Nothing new is added here. A new rule would have
+to go into this guide *and* the LLM prompt, so both are judged by one definition.
+
+| If the comment… | Label |
+|---|---|
+| praises or likes the product or a part of it | positive |
+| dislikes or criticises it, or reports a problem with it | negative |
+| asks a question or guesses | neutral |
+| talks about the video or the creator only ("nice video bro") | neutral |
+| is a joke, a plain fact or "first!", with no opinion on the product | neutral |
+| compares: what does it say about **this** product? | that side |
+| is sarcastic ("wow, only 2 hours of battery") | the meaning, not the words |
+| has mixed feelings | the stronger one; neutral only if truly equal |
+| is gibberish, unreadable or in another language | skip |
+
 ## Videos: overall plus three topics
 
 - `overall`: the reviewer's **final verdict on the whole product**: would they recommend it?
