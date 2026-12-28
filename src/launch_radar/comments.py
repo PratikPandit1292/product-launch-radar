@@ -26,7 +26,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from launch_radar import prompts
 from launch_radar.collector import slugify
@@ -60,6 +60,8 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE = 50
 COMMENTS_SCHEMA_VERSION = 1
 FILE_SUFFIX = ".comments.json"
+
+T = TypeVar("T")
 
 
 # --- one provider ------------------------------------------------------------------
@@ -154,9 +156,7 @@ def load_run_comments(path: Path) -> RunComments:
 # --- batches and saved rows --------------------------------------------------------
 
 
-def split_batches(
-    items: Sequence[PreparedComment], size: int = BATCH_SIZE
-) -> list[list[PreparedComment]]:
+def split_batches(items: Sequence[T], size: int = BATCH_SIZE) -> list[list[T]]:
     """Split into as few batches as possible, of nearly equal size (100 -> 50 + 50,
     101 -> 34 + 34 + 33), so no batch is a tiny leftover."""
     if size < 1:
@@ -165,7 +165,7 @@ def split_batches(
         return []
     count = math.ceil(len(items) / size)
     base, extra = divmod(len(items), count)
-    batches: list[list[PreparedComment]] = []
+    batches: list[list[T]] = []
     start = 0
     for i in range(count):
         end = start + base + (1 if i < extra else 0)

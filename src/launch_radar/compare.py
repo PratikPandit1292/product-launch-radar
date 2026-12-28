@@ -576,19 +576,21 @@ def write_outputs(
     return paths
 
 
-def purge_old_evals(eval_dir: Path, now: datetime, days: int = KEEP_DAYS) -> list[Path]:
-    """Delete compare-<time> folders older than `days` (they hold YouTube text, NFR-07).
-    Folders with any other name are never touched."""
+def purge_old_evals(
+    eval_dir: Path, now: datetime, days: int = KEEP_DAYS, *, prefix: str = FOLDER_PREFIX
+) -> list[Path]:
+    """Delete <prefix><time> folders (compare-..., accuracy-...) older than `days`: they
+    hold YouTube text (NFR-07). Folders with any other name are never touched."""
     removed: list[Path] = []
     if not eval_dir.is_dir():
         return removed
     cutoff = now - timedelta(days=days)
     for folder in eval_dir.iterdir():
-        if not folder.is_dir() or not folder.name.startswith(FOLDER_PREFIX):
+        if not folder.is_dir() or not folder.name.startswith(prefix):
             continue
         try:
             created = datetime.strptime(
-                folder.name.removeprefix(FOLDER_PREFIX), FOLDER_TIME_FORMAT
+                folder.name.removeprefix(prefix), FOLDER_TIME_FORMAT
             ).replace(tzinfo=UTC)
         except ValueError:
             continue

@@ -1,0 +1,103 @@
+# Comment accuracy against the answer key (M3 step 4, NFR-10)
+
+How often the LLM's comment sentiment matches the hand-labelled answer key (D2). Tool:
+`python -m launch_radar.evaluate`. It writes `data/eval/accuracy-<time>/`: `report.md`
+(numbers only, copied below), `mistakes.md` (comment text, never committed) and
+`predictions.csv`.
+
+## Method (fixed before the run)
+
+- **Answer key:** `eval/labels/comments.csv`, 100 comments labelled by hand before any LLM saw
+  them. 7 are `skip`, so **93 are scored**: 53 English, 40 Hindi (35 Hinglish, 5 Devanagari).
+  The guide is `labelling-guide.md`.
+- **Candidates:** main and backup from ADR-0004, each **on its own** (no failover), with comment
+  prompt `c1`. Comments are sent in batches per product (50 XUV 3XO, 43 iPhone 17), with the
+  product name but no video title, because the answer key mixes many videos. A real run gives
+  the title as well.
+- **Scores:** accuracy with a 95% range (Wilson interval), macro F1, precision and recall per
+  label, and a confusion table, for all comments, English, Hindi (hi + Hinglish) and each
+  product.
+- **Bars (NFR-10):** at least 80% overall and 70% on Hindi. Verdict per bar: *pass* means at
+  or above the bar; *borderline* means below it, but the bar is inside the range (needs more
+  labels); *fail* means the whole range is below.
+- **Decision rule for ADR-0004:**
+  - Main passes both bars: the decision is confirmed.
+  - Main fails but the backup passes: reopen the decision and propose a swap.
+  - Both fail: stay provisional and try a new comment prompt (`c2`).
+
+## Run 1: 2026-12-27, prompt c1
+
+| Candidate | Labelled | Overall | Hindi | NFR-10 |
+|---|---|---|---|---|
+| main: Gemini 3.5 Flash-Lite, thinking low | 93 of 93 | 60% (50–70%) fail | 70% (55–82%) pass | not met |
+| backup: Groq gpt-oss-120b | 43 of 93 | 53% (39–67%) | 63% (41–81%) | unknown (incomplete) |
+
+**Main, by group**
+
+| Group | Comments | Correct | Accuracy | 95% range | Macro F1 |
+|---|---|---|---|---|---|
+| All | 93 | 56 | 60% | 50–70% | 0.59 |
+| English | 53 | 28 | 53% | 40–66% | 0.47 |
+| Hindi (hi + Hinglish) | 40 | 28 | 70% | 55–82% | 0.68 |
+| Hinglish | 35 | 25 | 71% | 55–84% | 0.71 |
+| Hindi in Devanagari | 5 | 3 | 60% | 23–88% | 0.25 |
+| Mahindra XUV 3XO | 50 | 35 | 70% | 56–81% | 0.66 |
+| iPhone 17 | 43 | 21 | 49% | 35–63% | 0.48 |
+
+**Main, confusion table** (rows: answer key, columns: AI)
+
+| Answer key \ AI | positive | neutral | negative |
+|---|---|---|---|
+| positive | 18 | 14 | 2 |
+| neutral | 4 | 28 | 3 |
+| negative | 1 | 13 | 10 |
+
+Per label: positive precision 78%, recall 53%; neutral 51% and 80%; negative 67% and 42%.
+
+**Backup:** it labelled the iPhone batch (43 comments, 1 call). The XUV batch of 50 failed:
+- Groq sent back an empty answer three times.
+- Its fourth answer stopped after comment 6.
+
+On the 43 comments both labelled, the two agreed 33 times. Groq's timing is not meaningful:
+the computer slept during the run.
+
+## What the numbers say
+
+1. **The main model says "neutral" far too often.** It said neutral 55 times against 35 in the
+   key. 14 of the key's positives and 13 of its negatives became neutral. Almost every
+   mistake involves neutral; positive and negative are confused only 3 times.
+2. **English scored lower than Hindi** (53% against 70%). That is the opposite of the risk
+   expected in R5. The iPhone comments, mostly English, scored lowest (49%).
+3. **Part of the gap is in the answer key, not the model.** About 20 of the main model's 37
+   disagreements are comments where the answer key itself departs from `labelling-guide.md`:
+   - praise for the creator or the video, which the guide says is neutral
+   - questions and requests, which are neutral
+   - "first like" comments, which are neutral
+   - preferring a rival product, which is negative for this product
+
+   This count is a first reading by the AI assistant, so it is **not** used to change any
+   label or any number above. A blind re-check by the labeller decides it (next steps).
+4. **The backup can fail on a 50-comment batch.** In real runs a failed batch is retried in
+   the next run (NFR-04), but a backup that fails large batches gives little protection. A
+   smaller batch for Groq is the likely fix, and it needs its own test.
+
+## Decision
+
+- By the rule above, the main model fails the overall bar and the backup is incomplete.
+- **ADR-0004 stays provisional** and is not reopened: there is no evidence that the backup
+  is better.
+
+## Next steps
+
+1. **Blind re-check of the answer key.** The labeller re-labels, strictly by the guide:
+   - the disagreements, mixed with as many agreed comments
+   - in random order
+   - without seeing any AI label
+
+   Changed labels are recorded with the original kept, and both scores are reported.
+2. **Comment prompt `c2`,** aimed at the neutral bias. It uses the guide's own wording for
+   praise of the creator, for comparisons with rivals and for mild complaints. It is
+   measured with this tool on the same 93 comments.
+3. **Backup batch size.** Find a batch size Groq answers reliably, then score it on the full
+   93.
+4. **Video scoring**, once the 10 videos are labelled.
