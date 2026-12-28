@@ -87,6 +87,24 @@ the computer slept during the run.
 - **ADR-0004 stays provisional** and is not reopened: there is no evidence that the backup
   is better.
 
+## Blind re-check of the answer key (method, before any re-labelling)
+
+- **Who and what:** the labeller re-labels **all 100** comments, not only the disagreements,
+  with `python -m launch_radar.recheck`:
+  - in a new random order
+  - without the first label or any AI answer
+  - strictly by `labelling-guide.md`; its quick-check box only restates existing rules
+- **What is kept:**
+  - The re-checked label is used for scoring.
+  - The first is kept in `first_label` (and in git history).
+- **What is reported:**
+  - how often the two passes agree
+  - every change, by direction
+  - run 1 re-scored against the new labels with the **same AI answers**, so the difference
+    comes from the labels alone. Both scores are kept.
+- **Limit:** prompt c2 will be tuned on these same comments, so its final check is on about
+  50 freshly labelled comments.
+
 ## Next steps
 
 1. **Blind re-check of the answer key.** The labeller re-labels, strictly by the guide:
