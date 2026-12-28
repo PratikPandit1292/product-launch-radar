@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Product Launch Radar tracks how a product launch is received on YouTube. For each product it collects videos, transcripts and comments over a 28-day window. It then uses an LLM to extract aspects and sentiment, aggregates the results, and sends weekly reports and spike alerts. It is a solo learning and portfolio project, built in milestones M0 to M6 (`docs/05-project/roadmap.md`). M0 (scaffold), M1 (Collector, `launch-radar collect`) and M2 (LLM extraction, `launch-radar extract`) are done. M3 is in progress: comment preparation, the hand-labelled answer key (`eval/labels/`) and comment labelling (`launch-radar comments`) exist; the accuracy report, topic merging and aggregation are still only in `docs/`.
+Product Launch Radar tracks how a product launch is received on YouTube. For each product it collects videos, transcripts and comments over a 28-day window. It then uses an LLM to extract aspects and sentiment, aggregates the results, and sends weekly reports and spike alerts. It is a solo learning and portfolio project, built in milestones M0 to M6 (`docs/05-project/roadmap.md`). M0 (scaffold), M1 (Collector, `launch-radar collect`) and M2 (LLM extraction, `launch-radar extract`) are done. M3 is in progress: comment preparation, the hand-labelled answer key (`eval/labels/`) and comment labelling (`launch-radar comments`) and the comment accuracy report (`launch_radar.evaluate`) exist; video scoring against the answer key, topic merging and aggregation are still only in `docs/`.
 
 ## Commands
 
@@ -24,6 +24,7 @@ launch-radar extract "iPhone 17" --limit 3   # real M2 run (free LLM calls): wri
 launch-radar comments "iPhone 17" --limit 3  # real M3 run (free LLM calls): writes data/extractions/<product>/<video_id>.comments.json
 python -m launch_radar.compare               # LLM comparison (spends free Groq/Gemini calls): writes data/eval/compare-<time>/
 python -m launch_radar.goldset make          # answer-key sheets to label by hand: data/eval/labelling/ (then `save` -> eval/labels/)
+python -m launch_radar.evaluate              # comment accuracy vs the answer key (free Gemini/Groq calls): writes data/eval/accuracy-<time>/
 ```
 
 `launch-radar` (or `python -m launch_radar`) exits 0 on success, 1 when the run fails (quota, YouTube refused, offline; for `extract` and `comments`, every LLM provider ran out) and 2 on usage errors (no key, empty product, no run file to extract from). It spends real quota, so tests use the fakes in `tests/test_cli.py`.
@@ -43,6 +44,7 @@ CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`,
 - `extract.ExtractionRunner` is the M2 pipeline: newest run file, en/hi transcripts, clean, chunk, `FailoverExtractor` (main then backup from ADR-0004: a used-up limit or rejected key (`ProviderAuthError`) drops a provider for the run, a server problem moves only that piece), `check_evidence` per piece, `combine()` into one view per video, then `data/extractions/<product>/<video_id>.json`. Videos already `ok` with the current `PROMPT_VERSION` are skipped (idempotent); files are purged after 30 days like run files.
 - `comments.CommentRunner` is the M3 comment pipeline (FR-14): `prepare_run()` comments per video, batches of up to 50 (split evenly), numbered list to the LLM, `parse_comment_batch()` checks every number appears once (topics beyond 3 are trimmed, not re-asked), then `data/extractions/<product>/<video_id>.comments.json`. No evidence quotes: the comment is its own evidence. Comments already labelled with the current `COMMENT_PROMPT_VERSION` are skipped one by one.
 - `goldset` builds the answer key (D2): `make` picks 100 comments (60 en / 35 hinglish / 5 hi, fixed seed) and the 10 comparison videos into Excel-friendly sheets in `data/eval/labelling/` (YouTube text, purged 30 days after `make`); `save` validates the labels and writes `eval/labels/*.csv`, which are committed and must never contain comment text or titles.
+- `evaluate` scores comment labels against `eval/labels/comments.csv` (NFR-10): texts are looked up again by comment ID in the run files (newest first, via `prepare_run`), skips are left out, and main and backup are each run alone (no failover), batched per product with no video title. It reports accuracy with a 95% Wilson range, macro F1, per-label precision/recall and a confusion table for all / English / Hindi (hi + hinglish) / per product; a bar inside the range is "borderline". Only `report.md` (numbers) may be copied into `docs/`; `mistakes.md` holds comment text.
 - Settings and result types are small frozen `@dataclass`es. Pydantic is used only for validating LLM output.
 
 ## Architecture (planned, from `docs/03-design/`)
