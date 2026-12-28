@@ -105,17 +105,71 @@ the computer slept during the run.
 - **Limit:** prompt c2 will be tuned on these same comments, so its final check is on about
   50 freshly labelled comments.
 
+## Blind re-check: results (2026-12-28)
+
+**The two passes agreed on 59 of 100 comments (59%).** 41 labels changed:
+
+| First label → re-checked | Count |
+|---|---|
+| positive → neutral | 16 |
+| negative → neutral | 9 |
+| skip → neutral | 6 |
+| neutral → negative | 6 |
+| positive → negative, negative → positive, neutral → positive, skip → positive | 1 each |
+
+- **Most changes went to neutral:** 31 of the 41, and 14 of them were English comments that
+  first said positive. This fits the guide's rule that praise for the video or the creator
+  only is neutral.
+- **The answer key now has 0 skips,** so all 100 comments have a sentiment.
+- **New label mix:**
+  - English: 15 positive, 36 neutral, 9 negative
+  - Hinglish: 5 positive, 18 neutral, 12 negative
+  - Hindi: 5 neutral
+
+**Run 1 re-scored** (the same AI answers, only the key changed; 93 comments, because the 7
+first-pass skips have no AI answer in run 1):
+
+| Main (Gemini, c1) | First key | Re-checked key | "Always neutral" with the re-checked key |
+|---|---|---|---|
+| Overall | 60% (50–70%), macro F1 0.59 | **75% (66–83%), macro F1 0.72** | 57%, macro F1 0.24 |
+| English (53) | 53% (40–66%), 0.47 | 75% (62–85%), 0.73 | 57% |
+| Hindi (40) | 70% (55–82%), 0.68 | **75% (60–86%), 0.76** | 57% |
+
+| Re-checked key \ AI | positive | neutral | negative |
+|---|---|---|---|
+| positive (19) | 16 | 2 | 1 |
+| neutral (53) | 7 | 43 | 3 |
+| negative (21) | 0 | 10 | 11 |
+
+**What it means:**
+1. **The overall score is borderline, and Hindi passes.**
+   - Overall: 75% is under the 80% bar, but 80% is inside the range.
+   - Hindi: 75% is above the 70% bar.
+   - So NFR-10 is "met, but close: needs more labels".
+2. **The gain is not just "more neutrals in the key".**
+   - A model that always answers neutral would also gain, from 38% to 57%.
+   - But macro F1, which that trick cannot fool, rose from 0.59 to 0.72. The "always
+     neutral" model gets 0.24.
+3. **The remaining weakness is negatives.**
+   - The AI finds only 11 of 21 negative comments (recall 52%) and calls 10 of them neutral.
+   - It finds 16 of 19 positives and 43 of 53 neutrals.
+   - Prompt c2 should aim here.
+4. **59% self-agreement is low.** Sentiment on short comments is hard even for one careful
+   person, and the first pass was looser than the guide. Treat any single score as ±8–10
+   points.
+5. **Possible influence.** Before re-checking, the labeller knew from run 1 that the AI leans
+   neutral. Three things limit this:
+   - all comments were re-labelled, blind and in a new order
+   - the first labels stay on record
+   - the final decision uses about 50 fresh comments labelled before any AI sees them
+
 ## Next steps
 
-1. **Blind re-check of the answer key.** The labeller re-labels, strictly by the guide:
-   - the disagreements, mixed with as many agreed comments
-   - in random order
-   - without seeing any AI label
-
-   Changed labels are recorded with the original kept, and both scores are reported.
-2. **Comment prompt `c2`,** aimed at the neutral bias. It uses the guide's own wording for
-   praise of the creator, for comparisons with rivals and for mild complaints. It is
-   measured with this tool on the same 93 comments.
+1. ~~Blind re-check of the answer key~~: done (above).
+2. **Comment prompt `c2`,** aimed at the missed negatives. It uses the guide's own wording for
+   criticism, reported problems, comparisons with rivals and sarcasm. It is measured with this
+   tool on the 100 re-checked comments. Re-score c1 on the same run so both are compared on
+   all 100.
 3. **Backup batch size.** Find a batch size Groq answers reliably, then score it on the full
    93.
 4. **Video scoring**, once the 10 videos are labelled.
