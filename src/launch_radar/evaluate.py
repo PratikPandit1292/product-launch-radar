@@ -45,10 +45,15 @@ from typing import Literal
 
 from launch_radar import prompts
 from launch_radar.collector import DEFAULT_RUNS_DIR, slugify
-from launch_radar.comments import BATCH_SIZE, CommentClassifier, split_batches
+from launch_radar.comments import (
+    BATCH_SIZE,
+    COMMENT_PROVIDERS,
+    CommentClassifier,
+    split_batches,
+)
 from launch_radar.compare import DEFAULT_EVAL_DIR, FOLDER_TIME_FORMAT, purge_old_evals
 from launch_radar.config import Settings
-from launch_radar.extract import BACKUP, MAIN, ProviderChoice, make_client
+from launch_radar.extract import ProviderChoice, make_client
 from launch_radar.llm import LLMClient, LLMError, ProviderAuthError, ProviderExhaustedError
 from launch_radar.preprocess import HINDI_LANGUAGES, prepare_run
 
@@ -523,7 +528,8 @@ ClientFactory = Callable[[ProviderChoice, Settings], LLMClient]
 
 def describe(choice: ProviderChoice) -> str:
     thinking = f", thinking {choice.thinking_level}" if choice.thinking_level else ""
-    return f"{choice.provider} {choice.model}{thinking}"
+    reasoning = f", reasoning {choice.reasoning_effort}" if choice.reasoning_effort else ""
+    return f"{choice.provider} {choice.model}{thinking}{reasoning}"
 
 
 def main(
@@ -561,7 +567,7 @@ def main(
     except UsageError as exc:
         out(f"Error: {exc}")
         return 2
-    choices = [c for c in (MAIN, BACKUP) if args.only in (None, c.role)]
+    choices = [c for c in COMMENT_PROVIDERS if args.only in (None, c.role)]
     settings = settings or Settings.from_env()
     keys = {"gemini": settings.gemini_api_key, "groq": settings.groq_api_key}
     missing_keys = sorted(

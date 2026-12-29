@@ -362,9 +362,10 @@ def test_main_scores_both_candidates_and_writes_three_files(tmp_path: Path) -> N
 
 def test_main_only_one_provider_and_its_key(tmp_path: Path) -> None:
     clients: dict[str, FakeLLM] = {}
-    code, _ = run_main(tmp_path, "--only", "backup", clients=clients,
+    code, lines = run_main(tmp_path, "--only", "backup", clients=clients,
                        settings=Settings(groq_api_key="q"))
     assert code == 0 and list(clients) == ["groq"]
+    assert "--- backup: groq openai/gpt-oss-120b, reasoning low, prompt c1 ---" in lines
 
 
 def test_main_usage_errors(tmp_path: Path) -> None:
