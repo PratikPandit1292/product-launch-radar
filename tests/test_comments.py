@@ -369,3 +369,20 @@ def test_load_run_comments(tmp_path: Path) -> None:
 def test_default_runner_builds_without_network() -> None:
     built = default_comment_runner(Settings(gemini_api_key="g", groq_api_key="q"), print)
     assert isinstance(built, CommentRunner)
+
+
+def test_comments_use_the_low_thinking_backup_but_transcripts_do_not() -> None:
+    from launch_radar.comments import COMMENT_PROVIDERS
+    from launch_radar.extract import BACKUP, MAIN, available_providers, make_client
+    from launch_radar.groq_client import GroqClient
+
+    assert COMMENT_PROVIDERS[0] == MAIN
+    assert COMMENT_PROVIDERS[1].provider == "groq"
+    assert COMMENT_PROVIDERS[1].reasoning_effort == "low"
+    assert BACKUP.reasoning_effort is None  # transcripts keep the M2 setting
+    settings = Settings(groq_api_key="q")
+    assert available_providers(settings, COMMENT_PROVIDERS) == [COMMENT_PROVIDERS[1]]
+    client = make_client(COMMENT_PROVIDERS[1], settings)
+    assert isinstance(client, GroqClient) and client.reasoning_effort == "low"
+    transcripts = make_client(BACKUP, settings)
+    assert isinstance(transcripts, GroqClient) and transcripts.reasoning_effort is None

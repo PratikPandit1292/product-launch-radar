@@ -17,5 +17,5 @@
 - **Fresh comments:** on 60 comments labelled by hand and never used for tuning, the main model with comment prompt c1 scored **83.5% overall and 85% on Hindi** (average of 2 runs), so NFR-10 is met. **This decision is confirmed.**
 - **The prompt:** c1 stays the comment prompt, because c2 did not beat it by the 3 points the rule required.
 - **Known limit:** the model under-counts complaints. It finds about 56% of negative comments, but it is always right when it says negative.
-- **The backup** still has to show it can label large batches (next step).
+- **The backup** failed on 50-comment batches because its thinking used up the answer limit. For comments it now runs with `reasoning_effort: low`. That labelled every batch, at 81.5% overall and 83.5% Hindi on the fresh comments, close to the main model. Transcripts keep the M2 setting.
 - Details: `docs/04-testing/evaluation.md`.

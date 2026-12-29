@@ -250,3 +250,48 @@ def test_smoke_real_groq_extraction() -> None:
     report = check_evidence(outcome.extraction.result, SMOKE_TEXT)
     assert outcome.extraction.result.aspects
     assert report.verified >= 1
+
+
+# --- thinking and cut-off answers (M3 step 5) ---------------------------------------
+
+
+def test_reasoning_effort_is_sent_only_when_asked() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=ok_body())
+
+    send(make_client(handler))
+    low = make_client(handler, reasoning_effort="low")
+    send(low)
+    assert "reasoning_effort" not in bodies[0]
+    assert bodies[1]["reasoning_effort"] == "low"
+    assert low.reasoning_effort == "low"
+
+
+def test_cut_off_answer_is_refused_with_the_token_counts() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = ok_body('{"items": [{"n": 1')
+        body["choices"][0]["finish_reason"] = "length"
+        body["usage"]["completion_tokens"] = 3072
+        body["usage"]["completion_tokens_details"] = {"reasoning_tokens": 2875}
+        return httpx.Response(200, json=body)
+
+    with pytest.raises(LLMRequestError, match=r"cut off .* 3072 tokens \(2875 spent thinking\)"):
+        send(make_client(handler))
+
+
+def test_cut_off_answer_is_not_asked_again() -> None:
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        body = ok_body("{")
+        body["choices"][0]["finish_reason"] = "length"
+        return httpx.Response(200, json=body)
+
+    extractor = Extractor(make_client(handler), sleep=lambda s: None, jitter=lambda: 0.0)
+    with pytest.raises(LLMRequestError, match="cut off"):
+        extractor.extract("v1", "some transcript text here", product="Phone")
+    assert len(calls) == 1

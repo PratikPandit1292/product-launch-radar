@@ -9,13 +9,19 @@ The form's JSON Schema is already inside the system prompt, so the request asks 
 JSON mode (`json_object`) instead of sending the schema a second time: that would double
 about 1,000 tokens per call against the 8,000-a-minute limit. The answer's shape is
 checked locally by Pydantic either way.
+
+gpt-oss models "think" before answering, and the thinking counts against the answer's
+length limit. With long batches (50 comments) the default thinking used almost all of it
+and the answer was cut off (M3 step 5), so callers can ask for less (`reasoning_effort`).
+An answer Groq reports as cut off (`finish_reason: length`) is refused at once: asking
+again would only cut it off again.
 """
 
 from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -33,6 +39,8 @@ DEFAULT_MODEL = "openai/gpt-oss-120b"
 FREE_TIER_MIN_INTERVAL_S = 6.0  # 10 requests a minute
 REQUEST_TIMEOUT_S = 90.0
 MAX_REASON_CHARS = 200
+
+ReasoningEffort = Literal["low", "medium", "high"]
 
 
 def parse_retry_after(value: str | None) -> float | None:
@@ -53,6 +61,7 @@ class GroqClient:
         http: httpx.Client | None = None,
         model: str = DEFAULT_MODEL,
         timer: Callable[[], float] = time.perf_counter,
+        reasoning_effort: ReasoningEffort | None = None,
     ) -> None:
         if not api_key:
             raise ValueError("A Groq API key is required (set GROQ_API_KEY in .env)")
@@ -60,6 +69,7 @@ class GroqClient:
         self._http = http or httpx.Client(timeout=REQUEST_TIMEOUT_S)
         self._model = model
         self._timer = timer
+        self._reasoning_effort = reasoning_effort
 
     @property
     def provider(self) -> str:
@@ -73,9 +83,13 @@ class GroqClient:
     def min_interval_s(self) -> float:
         return FREE_TIER_MIN_INTERVAL_S
 
+    @property
+    def reasoning_effort(self) -> ReasoningEffort | None:
+        return self._reasoning_effort
+
     def complete(self, system: str, turns: list[Turn], schema: dict[str, Any]) -> LLMReply:
         """Send one request. `schema` is unused here: it is already in `system`."""
-        body = {
+        body: dict[str, Any] = {
             "model": self._model,
             "messages": [
                 {"role": "system", "content": system},
@@ -84,6 +98,8 @@ class GroqClient:
             "response_format": {"type": "json_object"},
             "temperature": 0,
         }
+        if self._reasoning_effort is not None:
+            body["reasoning_effort"] = self._reasoning_effort
         began = self._timer()
         try:
             response = self._http.post(
@@ -111,10 +127,18 @@ class GroqClient:
     def _reply(self, response: httpx.Response, seconds: float) -> LLMReply:
         try:
             data = response.json()
-            text = data["choices"][0]["message"]["content"] or ""
+            choice = data["choices"][0]
+            text = choice["message"]["content"] or ""
             usage = data.get("usage") or {}
         except (ValueError, KeyError, IndexError, TypeError):
             raise ProviderUnavailableError("groq: unexpected response shape") from None
+        if choice.get("finish_reason") == "length":
+            thinking = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+            raise LLMRequestError(
+                f"groq: answer cut off at the length limit after "
+                f"{usage.get('completion_tokens')} tokens ({thinking} spent thinking); "
+                "send fewer items or ask for less reasoning"
+            )
         return LLMReply(
             text=str(text),
             provider=self.provider,

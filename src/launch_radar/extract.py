@@ -39,7 +39,7 @@ from launch_radar.extraction import (
     normalize,
 )
 from launch_radar.gemini_client import GeminiClient, ThinkingLevel
-from launch_radar.groq_client import GroqClient
+from launch_radar.groq_client import GroqClient, ReasoningEffort
 from launch_radar.llm import (
     AllProvidersDownError,
     ExtractionFailedError,
@@ -69,21 +69,30 @@ class ProviderChoice:
     provider: Literal["gemini", "groq"]
     model: str
     thinking_level: ThinkingLevel | None = None
+    reasoning_effort: ReasoningEffort | None = None  # Groq only
 
 
 MAIN = ProviderChoice("main", "gemini", "gemini-3.5-flash-lite", "low")
-BACKUP = ProviderChoice("backup", "groq", "openai/gpt-oss-120b")
+BACKUP = ProviderChoice("backup", "groq", "openai/gpt-oss-120b")  # transcripts (M2)
+# Comments (M3 step 5): with default thinking, a 50-comment answer was cut off.
+COMMENT_BACKUP = ProviderChoice(
+    "backup", "groq", "openai/gpt-oss-120b", reasoning_effort="low"
+)
 
 
-def available_providers(settings: Settings) -> list[ProviderChoice]:
+def available_providers(
+    settings: Settings, choices: Sequence[ProviderChoice] = (MAIN, BACKUP)
+) -> list[ProviderChoice]:
     """Main then backup, leaving out any provider whose key is not set."""
     keys = {"gemini": settings.gemini_api_key, "groq": settings.groq_api_key}
-    return [choice for choice in (MAIN, BACKUP) if keys[choice.provider]]
+    return [choice for choice in choices if keys[choice.provider]]
 
 
 def make_client(choice: ProviderChoice, settings: Settings) -> LLMClient:
     if choice.provider == "groq":
-        return GroqClient(settings.groq_api_key, model=choice.model)
+        return GroqClient(
+            settings.groq_api_key, model=choice.model, reasoning_effort=choice.reasoning_effort
+        )
     return GeminiClient(
         settings.gemini_api_key, model=choice.model, thinking_level=choice.thinking_level
     )

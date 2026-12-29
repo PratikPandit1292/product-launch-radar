@@ -280,11 +280,50 @@ first-pass skips have no AI answer in run 1):
     in R5.
   - Later ideas, one at a time: video titles as context, or thinking "medium".
 
+## Step 5: the backup for comments (2026-12-29)
+
+**Cause of run 1's failed Groq batch:** gpt-oss "thinks" before answering, and the thinking
+counts against Groq's answer limit.
+- On a 50-comment batch with default thinking, the answer stopped at 3,072 tokens. 2,875 of
+  them were thinking, so only 8 of 50 items were written (`finish_reason: length`).
+- With `reasoning_effort: low`, the same batch used 765 thinking tokens and 4,108 tokens in
+  total, and all 50 items came back in 3.2 s.
+- Allowing a longer answer also worked, but it used 6,355 tokens, close to the free limit of
+  8,000 tokens a minute.
+
+**Change:**
+- Comments now use Groq with `reasoning_effort: low` (`COMMENT_BACKUP`). Transcripts keep the
+  M2 setting.
+- Groq answers reported as cut off are refused at once, with the token counts, instead of
+  being asked again.
+
+**Decision rule (fixed before the runs):** the backup is fit for comments if it labels every
+comment in all 4 runs. If it scores under 70% overall on the fresh comments, ADR-0004 and R7
+get a note that comments it labels are lower quality.
+
+| Groq gpt-oss-120b, reasoning low, prompt c1 | Answer key (100) | Fresh (60) |
+|---|---|---|
+| Comments labelled | 100 and 100 of 100 | 60 and 60 of 60 |
+| Overall | 75.5% (75, 76) | **81.5%** (85, 78) |
+| Hindi | 76.5% (78, 75) | **83.5%** (87, 80) |
+| Macro F1 | 0.71 | 0.78 |
+| Negative recall | 55% | 72% (7 and 6 of 9) |
+| Main (Gemini, c1), for comparison | 76.0% overall, 76.5% Hindi | 83.5% overall, 85.0% Hindi |
+
+**Result:**
+- **Fit for comments.** Every batch completed. Groq's limit of 8,000 tokens a minute caused
+  one short wait, which the normal retry handled.
+- Accuracy is **close to the main model's** and well above 70%, so no lower-quality note is
+  needed.
+- Groq varies more between runs (85% against 78% on the fresh comments), but on the fresh
+  set it found more of the negatives.
+
 ## Next steps
 
 1. ~~Blind re-check of the answer key~~: done (above).
 2. ~~Comment prompt `c2`~~: done (Run 2). It ties with c1, and both go to step 4.
 3. ~~Fresh check (step 4)~~: done. c1 stays the default, NFR-10 is met and ADR-0004 is
    confirmed.
-4. **Backup batch size.** Find a batch size Groq answers reliably, then score it on all 100.
+4. ~~Backup for comments~~: done (step 5). Groq with reasoning low labels 50-comment batches,
+   at 81.5% overall and 83.5% Hindi on the fresh comments.
 5. **Video scoring**, once the 10 videos are labelled.

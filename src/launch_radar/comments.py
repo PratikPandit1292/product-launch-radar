@@ -32,7 +32,10 @@ from launch_radar import prompts
 from launch_radar.collector import slugify
 from launch_radar.config import Settings
 from launch_radar.extract import (
+    COMMENT_BACKUP,
     DEFAULT_EXTRACTIONS_DIR,
+    MAIN,
+    ProviderChoice,
     available_providers,
     make_client,
     purge_old_extractions,
@@ -62,6 +65,8 @@ COMMENTS_SCHEMA_VERSION = 1
 FILE_SUFFIX = ".comments.json"
 
 T = TypeVar("T")
+# Groq thinks less for comments, so a 50-comment answer is not cut off (M3 step 5).
+COMMENT_PROVIDERS: tuple[ProviderChoice, ...] = (MAIN, COMMENT_BACKUP)
 
 
 # --- one provider ------------------------------------------------------------------
@@ -368,6 +373,6 @@ def default_comment_runner(
 ) -> CommentRunner:
     classifiers = [
         (choice.provider, CommentClassifier(make_client(choice, settings)))
-        for choice in available_providers(settings)
+        for choice in available_providers(settings, COMMENT_PROVIDERS)
     ]
     return CommentRunner(classifiers, progress=progress)
