@@ -55,6 +55,7 @@ class FakeLLM:
         self.script = list(script)
         self.rule = rule
         self.prompts: list[str] = []
+        self.systems: list[str] = []
 
     @property
     def provider(self) -> str:
@@ -70,6 +71,7 @@ class FakeLLM:
 
     def complete(self, system: str, turns: list[Turn], schema: dict[str, Any]) -> LLMReply:
         self.prompts.append(turns[0].text)
+        self.systems.append(system)
         item = self.script.pop(0) if self.script else None
         if isinstance(item, Exception):
             raise item
@@ -383,3 +385,24 @@ def test_main_exits_1_when_nothing_was_labelled(tmp_path: Path) -> None:
     code, lines = run_main(tmp_path, clients=clients)
     assert code == 1
     assert any("NFR-10 unknown" in line for line in lines)
+
+
+def test_main_uses_the_chosen_comment_prompt(tmp_path: Path) -> None:
+    clients: dict[str, FakeLLM] = {}
+    code, lines = run_main(tmp_path, "--only", "main", "--prompt", "c2", clients=clients)
+    assert code == 0
+    assert "--- main: gemini gemini-3.5-flash-lite, thinking low, prompt c2 ---" in lines
+    assert all("Deciding the sentiment" in system for system in clients["gemini"].systems)
+    report = (tmp_path / "eval" / "accuracy-20261227T100000Z" / "report.md").read_text(
+        encoding="utf-8")
+    assert "comment prompt `c2`" in report
+
+
+def test_main_default_prompt_is_c1_and_unknown_prompt_is_rejected(tmp_path: Path) -> None:
+    clients: dict[str, FakeLLM] = {}
+    code, _ = run_main(tmp_path, "--only", "main", clients=clients)
+    assert code == 0
+    assert not any("Deciding the sentiment" in system for system in clients["gemini"].systems)
+    with pytest.raises(SystemExit) as stopped:
+        run_main(tmp_path / "other", "--prompt", "c9")
+    assert stopped.value.code == 2

@@ -185,7 +185,7 @@ def test_save_keeps_first_labels_and_counts_changes(tmp_path: Path) -> None:
     assert code == 0
     assert "Re-checked : 5" in out
     assert "Same       : 3 (60% agreement with your first pass)" in out
-    assert "Changed    : 2  positive→neutral 1, skip→negative 1" in out
+    assert "Changed    : 2  positive->neutral 1, skip->negative 1" in out
     assert "no accuracy run with AI answers" in out
     rows = saved(tmp_path)
     assert tuple(rows[0]) == SAVED_COLUMNS  # never a text column
@@ -214,8 +214,8 @@ def test_save_rescores_the_last_run_with_answers(tmp_path: Path) -> None:
     code, out, _ = run(tmp_path, "save")
     assert code == 0
     assert "Re-score of accuracy-20261227T000000Z" in out
-    assert "overall  : 50% (15–85%, 4 comments) → 75% (30–95%, 4 comments)" in out
-    assert "Hindi    : 50% (9–91%, 2 comments) → 50% (9–91%, 2 comments)" in out
+    assert "overall  : 50% (15-85%, 4 comments) -> 75% (30-95%, 4 comments)" in out
+    assert "Hindi    : 50% (9-91%, 2 comments) -> 50% (9-91%, 2 comments)" in out
     assert "1 labelled comment(s) have no AI answer" in out  # e: skip -> negative
 
 

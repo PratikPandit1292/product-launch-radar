@@ -163,13 +163,59 @@ first-pass skips have no AI answer in run 1):
    - the first labels stay on record
    - the final decision uses about 50 fresh comments labelled before any AI sees them
 
+## Run 2: prompt c1 against c2 (2026-12-29)
+
+- **Setup:** main provider only (Gemini 3.5 Flash-Lite, thinking low), on all 100 re-checked
+  comments. There are no skips now.
+- **What c2 changes:** c2 is c1 plus a "Deciding the sentiment" section:
+  - neutral only when there is no feeling about the product
+  - criticism counts even when it is mild, polite, joking or indirect
+  - signs of each label
+  - 10 examples: 6 from the labelling guide and 4 invented. None is close to an answer-key
+    comment; the highest text similarity is 0.51.
+- **Repeats:** each prompt ran twice. One extra c1 run broke off on a network error and is not
+  counted.
+- **Decision rule (fixed before the runs):** c2 goes forward if, on average, overall accuracy
+  and negative recall are higher, Hindi stays at 70% or more, and macro F1 is not lower.
+
+| Average of 2 runs | c1 | c2 |
+|---|---|---|
+| Overall | 76.0% (75, 77) | 76.5% (76, 77) |
+| English (60) | 76.0% | 77.5% |
+| Hindi (40) | 76.5% (75, 78) | 75.0% (75, 75) |
+| Macro F1 | 0.71 | 0.72 |
+| Negative recall (21) | 52% (52, 52) | 57% (62, 52) |
+| Neutral recall (59) | 85.5% | 85.5% |
+| Positive recall (20) | 72.5% | 70.0% |
+| Same label in both of its runs | 94 of 100 | 91 of 100 |
+
+**Result:**
+- **c2 passes all four parts of the rule, but only just.** The overall gain is half a
+  comment, and the negative gain comes from one of its two runs.
+- **c1 and c2 gave different labels to only 5 of 100 comments.** The extra wording barely
+  changes how the model answers.
+- In practice, **c1 and c2 are tied.** Both are about 76% overall (borderline for NFR-10) and
+  about 76% on Hindi (pass).
+
+**Why the prompt cannot fix the rest:**
+- Every run misses about 8 of the 21 negative comments in the same way.
+- By the assistant's reading, most of them are not clear complaints about this product:
+  comments about another product, questions, criticism of the creator, or a passing joke.
+  The guide treats those as neutral or borderline.
+- The labeller agreed with themselves on 59% of the first pass. So the remaining gap looks
+  like how hard the task is, more than how the AI is told to do it.
+- The answer key stays frozen. More prompt rounds on these 100 comments would only fit the
+  prompt to them, so there is **no c3**.
+
+**Decision:**
+- c2 goes forward under the rule. **Step 4 tests both c1 and c2** on about 50 freshly labelled
+  comments, and that result decides the default prompt and ADR-0004.
+- Real runs keep using c1 until then (`COMMENT_PROMPT_VERSION = "c1"`).
+
 ## Next steps
 
 1. ~~Blind re-check of the answer key~~: done (above).
-2. **Comment prompt `c2`,** aimed at the missed negatives. It uses the guide's own wording for
-   criticism, reported problems, comparisons with rivals and sarcasm. It is measured with this
-   tool on the 100 re-checked comments. Re-score c1 on the same run so both are compared on
-   all 100.
+2. ~~Comment prompt `c2`~~: done (Run 2). It ties with c1, and both go to step 4.
 3. **Backup batch size.** Find a batch size Groq answers reliably, then score it on the full
    93.
 4. **Video scoring**, once the 10 videos are labelled.

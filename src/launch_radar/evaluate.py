@@ -3,15 +3,16 @@
 Run by hand (it spends a few free LLM calls, about 2 per candidate):
     python -m launch_radar.evaluate                  # main (Gemini) and backup (Groq)
     python -m launch_radar.evaluate --only backup
+    python -m launch_radar.evaluate --only main --prompt c2   # another comment prompt
 
 The answer key is `eval/labels/comments.csv` (IDs and labels only). The comment text is
 looked up again in the run files by comment ID, with the same preparation the answer key
 was made from (`preprocess.prepare_run`). Comments labelled "skip" are not scored.
 
 Each candidate labels the same comments with the normal `CommentClassifier` (prompt
-`COMMENT_PROMPT_VERSION`), in batches per product, with the product name but no video
-title (the answer key mixes many videos). There is no failover: each provider is measured
-on its own.
+`--prompt`, default `COMMENT_PROMPT_VERSION`), in batches per product, with the product
+name but no video title (the answer key mixes many videos). There is no failover: each
+provider is measured on its own.
 
 Scores: accuracy with a 95% range (Wilson), macro F1, precision and recall per label and a
 confusion table, for all comments, English, Hindi (hi + Hinglish), and each product.
@@ -341,6 +342,7 @@ def render_report(
     missing: Sequence[GoldComment],
     results: Sequence[CandidateResult],
     created: datetime,
+    prompt_version: str = prompts.COMMENT_PROMPT_VERSION,
 ) -> str:
     """Numbers only: never any comment text (a test checks this)."""
     skipped = sum(g.label == SKIP for g in gold)
@@ -350,7 +352,7 @@ def render_report(
         "# Comment accuracy against the answer key (M3 step 4)",
         "",
         f"- Made: {created:%Y-%m-%d %H:%M} UTC, comment prompt "
-        f"`{prompts.COMMENT_PROMPT_VERSION}`, batches per product, no video title.",
+        f"`{prompt_version}`, batches per product, no video title.",
         f"- Answer key: {len(gold)} comments, {skipped} marked skip, "
         f"{len(items)} scored ({english} English, {hindi} Hindi)."
         + (f" {len(missing)} not found in the run files and left out." if missing else ""),
@@ -498,6 +500,7 @@ def write_outputs(
     missing: Sequence[GoldComment],
     results: Sequence[CandidateResult],
     created: datetime,
+    prompt_version: str = prompts.COMMENT_PROMPT_VERSION,
 ) -> OutputPaths:
     folder = eval_dir / f"{FOLDER_PREFIX}{created:{FOLDER_TIME_FORMAT}}"
     folder.mkdir(parents=True, exist_ok=True)
@@ -505,7 +508,8 @@ def write_outputs(
         folder, folder / "report.md", folder / "mistakes.md", folder / "predictions.csv"
     )
     paths.report.write_text(
-        render_report(items, gold, missing, results, created), encoding="utf-8"
+        render_report(items, gold, missing, results, created, prompt_version),
+        encoding="utf-8"
     )
     paths.mistakes.write_text(render_mistakes(items, results), encoding="utf-8")
     write_predictions(paths.predictions, items, results)
@@ -541,6 +545,12 @@ def main(
     parser.add_argument("--runs", type=Path, default=DEFAULT_RUNS_DIR, help="run files folder")
     parser.add_argument("--out", type=Path, default=DEFAULT_EVAL_DIR, help="where to write")
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    parser.add_argument(
+        "--prompt",
+        choices=prompts.COMMENT_PROMPT_VERSIONS,
+        default=prompts.COMMENT_PROMPT_VERSION,
+        help=f"comment prompt version (default {prompts.COMMENT_PROMPT_VERSION})",
+    )
     args = parser.parse_args(argv)
     if args.batch_size < 1:
         out("--batch-size must be at least 1")
@@ -576,9 +586,10 @@ def main(
 
     results = []
     for choice in choices:
-        out(f"--- {choice.role}: {describe(choice)} ---")
+        out(f"--- {choice.role}: {describe(choice)}, prompt {args.prompt} ---")
         classifier = CommentClassifier(
-            client_factory(choice, settings), timer=timer, sleep=sleep
+            client_factory(choice, settings), timer=timer, sleep=sleep,
+            prompt_version=args.prompt,
         )
         results.append(
             label_gold(
@@ -586,7 +597,7 @@ def main(
                 batch_size=args.batch_size, timer=timer, progress=out,
             )
         )
-    paths = write_outputs(args.out, items, gold, missing, results, now)
+    paths = write_outputs(args.out, items, gold, missing, results, now, args.prompt)
     for r in results:
         overall, hindi = _verdicts(items, r)
         v_all = verdict(overall, OVERALL_BAR, complete=r.complete)
