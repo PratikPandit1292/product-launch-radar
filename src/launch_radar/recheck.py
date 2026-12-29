@@ -243,7 +243,7 @@ def save(labels_path: Path, sheet_dir: Path, eval_dir: Path) -> RecheckResult:
 
 
 def _pct(s: Scores) -> str:
-    return f"{s.accuracy * 100:.0f}% ({s.low * 100:.0f}–{s.high * 100:.0f}%, {s.n} comments)"
+    return f"{s.accuracy * 100:.0f}% ({s.low * 100:.0f}-{s.high * 100:.0f}%, {s.n} comments)"
 
 
 def main(
@@ -294,7 +294,7 @@ def main(
     print(f"Re-checked : {result.rechecked}", file=out)
     print(f"Same       : {result.same} ({share * 100:.0f}% agreement with your first pass)",
           file=out)
-    changed = ", ".join(f"{a}→{b} {n}" for (a, b), n in result.changes.items())
+    changed = ", ".join(f"{a}->{b} {n}" for (a, b), n in result.changes.items())
     print(f"Changed    : {sum(result.changes.values())}" + (f"  {changed}" if changed else ""),
           file=out)
     if result.not_in_sheet:
@@ -306,10 +306,10 @@ def main(
         print("Re-score   : no accuracy run with AI answers found in "
               f"{eval_dir} (run python -m launch_radar.evaluate)", file=out)
         return 0
-    print(f"Re-score of {r.predictions.parent.name} (same AI answers, old key → new key):",
+    print(f"Re-score of {r.predictions.parent.name} (same AI answers, old key -> new key):",
           file=out)
-    print(f"  overall  : {_pct(r.before)} → {_pct(r.after)}", file=out)
-    print(f"  Hindi    : {_pct(r.before_hindi)} → {_pct(r.after_hindi)}", file=out)
+    print(f"  overall  : {_pct(r.before)} -> {_pct(r.after)}", file=out)
+    print(f"  Hindi    : {_pct(r.before_hindi)} -> {_pct(r.after_hindi)}", file=out)
     if r.no_answer:
         print(f"  note     : {r.no_answer} labelled comment(s) have no AI answer in that run",
               file=out)

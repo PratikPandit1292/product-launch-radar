@@ -104,11 +104,35 @@ def test_fix_prompt_lists_every_problem() -> None:
 C1_SHA256 = "2a7bd37347a15f1a107ce37f08b56a909e5d14c3c5605e126c4a1bb012487a0b"
 
 
+# Fingerprint of c2 when it was published (M3 step 3). Never edit it: add c3 instead.
+C2_SHA256 = "7db25c577c57c4c532ef6be3dfa62372c080cef9a2fcbef2c714b3ba3b94c237"
+
+
 def test_c1_text_never_changes() -> None:
-    assert prompts.COMMENT_PROMPT_VERSIONS == ("c1",)
-    assert prompts.COMMENT_PROMPT_VERSION == "c1"
+    assert prompts.COMMENT_PROMPT_VERSIONS == ("c1", "c2")
+    assert prompts.COMMENT_PROMPT_VERSION == "c1"  # c2 becomes the default only after M3 step 4
     digest = hashlib.sha256(prompts._COMMENT_SYSTEM_C1.encode("utf-8")).hexdigest()
     assert digest == C1_SHA256
+
+
+def test_c2_text_never_changes() -> None:
+    digest = hashlib.sha256(prompts._COMMENT_SYSTEM_C2.encode("utf-8")).hexdigest()
+    assert digest == C2_SHA256
+
+
+def test_c2_keeps_c1_rules_and_adds_the_neutral_rule_and_examples() -> None:
+    schema = comment_batch_json_schema()
+    c1 = prompts.build_comment_system_prompt(schema, "c1")
+    c2 = prompts.build_comment_system_prompt(schema, "c2")
+    rules_c1 = c1.split("JSON Schema:", 1)[0]
+    assert c2.startswith(rules_c1.rstrip("\n"))  # c2 = c1's rules plus more
+    assert c1.split("JSON Schema:", 1)[1] == c2.split("JSON Schema:", 1)[1]  # same form
+    assert "Use neutral only when the comment shows no feeling about the product" in c2
+    assert "Criticism counts even when it is mild" in c2
+    examples = [line for line in c2.splitlines() if line.startswith('- "')]
+    labels = [line.rsplit("-> ", 1)[1] for line in examples]
+    assert len(examples) == 10
+    assert labels.count("negative") == 5 and set(labels) == {"positive", "neutral", "negative"}
 
 
 def test_comment_system_prompt_holds_schema_and_rules() -> None:
