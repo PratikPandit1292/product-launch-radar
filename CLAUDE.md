@@ -25,6 +25,7 @@ launch-radar comments "iPhone 17" --limit 3  # real M3 run (free LLM calls): wri
 python -m launch_radar.compare               # LLM comparison (spends free Groq/Gemini calls): writes data/eval/compare-<time>/
 python -m launch_radar.goldset make          # answer-key sheets to label by hand: data/eval/labelling/ (then `save` -> eval/labels/)
 python -m launch_radar.evaluate --only main --prompt c2   # comment accuracy vs the answer key (free Gemini/Groq calls): writes data/eval/accuracy-<time>/
+python -m launch_radar.freshset make          # 60 fresh comments (not in the answer key) to label for the final check: data/eval/fresh/ (then `save` -> eval/labels/fresh_comments.csv)
 python -m launch_radar.recheck make           # blind re-check sheet of all answer-key comments: data/eval/recheck/ (then `save` -> eval/labels/comments.csv)
 ```
 
@@ -46,6 +47,7 @@ CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`,
 - `comments.CommentRunner` is the M3 comment pipeline (FR-14): `prepare_run()` comments per video, batches of up to 50 (split evenly), numbered list to the LLM, `parse_comment_batch()` checks every number appears once (topics beyond 3 are trimmed, not re-asked), then `data/extractions/<product>/<video_id>.comments.json`. No evidence quotes: the comment is its own evidence. Comments already labelled with the current `COMMENT_PROMPT_VERSION` are skipped one by one.
 - `goldset` builds the answer key (D2): `make` picks 100 comments (60 en / 35 hinglish / 5 hi, fixed seed) and the 10 comparison videos into Excel-friendly sheets in `data/eval/labelling/` (YouTube text, purged 30 days after `make`); `save` validates the labels and writes `eval/labels/*.csv`, which are committed and must never contain comment text or titles.
 - `evaluate` scores comment labels against `eval/labels/comments.csv` (NFR-10): texts are looked up again by comment ID in the run files (newest first, via `prepare_run`), skips are left out, and main and backup are each run alone (no failover), batched per product with no video title. It reports accuracy with a 95% Wilson range, macro F1, per-label precision/recall and a confusion table for all / English / Hindi (hi + hinglish) / per product; a bar inside the range is "borderline". Only `report.md` (numbers) may be copied into `docs/`; `mistakes.md` holds comment text.
+- `freshset` makes the final, fair check set (M3 step 4): 60 comments (30 en / 27 hinglish / 3 hi, new seed) from the newest runs, excluding every answer-key ID; `save` needs all rows labelled and writes `eval/labels/fresh_comments.csv` in the answer-key format, for `evaluate --labels`.
 - `recheck` is the blind re-check of the answer key: `make` writes every answer-key comment in a new order with no first label or AI answer; `save` needs all rows labelled, writes `label` (re-checked) plus `first_label` (the original, never overwritten by a later re-check), and re-scores the newest accuracy run that has main-provider answers against old and new labels.
 - Settings and result types are small frozen `@dataclass`es. Pydantic is used only for validating LLM output.
 

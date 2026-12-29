@@ -6,6 +6,9 @@ Written by `python -m launch_radar.goldset save` from the hand-labelled sheets
 - `comments.csv`: `comment_id, video_id, product, language, label` and, after the blind
   re-check (`python -m launch_radar.recheck save`), `first_label`: the original label, kept
   so both passes stay on record. `label` is the one used for scoring.
+- `fresh_comments.csv`: the same columns as `comments.csv` (without `first_label`). These are 60
+  comments labelled after prompt c2 was written and never used for tuning: the final check
+  (`python -m launch_radar.freshset save`).
 - `videos.csv`: `video_id, product, language, overall, topic_1, topic_2, topic_3`
 
 These files hold **IDs and labels only, never comment text or titles**, so they can be

@@ -212,10 +212,34 @@ first-pass skips have no AI answer in run 1):
   comments, and that result decides the default prompt and ADR-0004.
 - Real runs keep using c1 until then (`COMMENT_PROMPT_VERSION = "c1"`).
 
+## Step 4: fresh check (method and rules, written before labelling)
+
+- **Comments:** 60 new ones, from `python -m launch_radar.freshset`:
+  - 30 English, 27 Hinglish, 3 Devanagari, so 30 count as Hindi
+  - products taking turns, a new fixed seed
+  - none from the answer key
+  - labelled by hand before any AI result on them exists
+- **Runs:** c1 and c2, twice each, with the main provider only:
+  `python -m launch_radar.evaluate --only main --labels eval/labels/fresh_comments.csv
+  --prompt c1|c2`.
+- **Default prompt:** c2 replaces c1 only if, averaged over its 2 runs on the fresh comments,
+  it beats c1 overall by **at least 3 points** and its Hindi score does not drop. Otherwise c1
+  stays, so thousands of saved comment labels are not redone for no real gain.
+- **ADR-0004,** judged with the chosen prompt on the fresh comments:
+  - overall at least 80% and Hindi at least 70%: **confirmed**
+  - a bar inside the range (borderline): **confirmed, flagged "close"**, with quality watched
+    in later runs
+  - a whole range below a bar: **stays provisional**, and the next try changes one thing at a
+    time (video titles as context, or thinking "medium")
+- **Information only:** the 160 comments together (answer key plus fresh) give a tighter
+  range, but 100 of them were used for tuning, so that number decides nothing.
+- **Limit:** 60 comments give a range of about ±12 points.
+
 ## Next steps
 
 1. ~~Blind re-check of the answer key~~: done (above).
 2. ~~Comment prompt `c2`~~: done (Run 2). It ties with c1, and both go to step 4.
-3. **Backup batch size.** Find a batch size Groq answers reliably, then score it on the full
-   93.
-4. **Video scoring**, once the 10 videos are labelled.
+3. **Fresh check (step 4):** label the 60 fresh comments, run c1 and c2, decide the default
+   prompt and ADR-0004. Do it before the iPhone run file expires (about 13 January).
+4. **Backup batch size.** Find a batch size Groq answers reliably, then score it on all 100.
+5. **Video scoring**, once the 10 videos are labelled.

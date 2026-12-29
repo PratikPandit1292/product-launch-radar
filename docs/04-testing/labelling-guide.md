@@ -75,6 +75,20 @@ to go into this guide *and* the LLM prompt, so both are judged by one definition
 | has mixed feelings | the stronger one; neutral only if truly equal |
 | is gibberish, unreadable or in another language | skip |
 
+## Fresh check (60 new comments)
+
+These comments were never used to tune a prompt, so they give the fair, final score
+(`evaluation.md`, step 4).
+
+1. `python -m launch_radar.freshset make` writes `data\eval\fresh\comments.csv`:
+   - 60 comments: 30 English, 27 Hinglish, 3 Devanagari
+   - none from the answer key
+   - an empty `label` column
+2. Label them by the rules on this page, including the quick-check table. Label them before
+   any AI result on these comments exists.
+3. `python -m launch_radar.freshset save` needs every row labelled and writes
+   `eval/labels/fresh_comments.csv` (IDs and labels only).
+
 ## Videos: overall plus three topics
 
 - `overall`: the reviewer's **final verdict on the whole product**: would they recommend it?
