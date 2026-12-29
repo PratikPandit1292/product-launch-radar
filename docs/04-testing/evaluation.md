@@ -235,11 +235,56 @@ first-pass skips have no AI answer in run 1):
   range, but 100 of them were used for tuning, so that number decides nothing.
 - **Limit:** 60 comments give a range of about ±12 points.
 
+## Step 4: fresh check results (2026-12-29)
+
+- **Labels:** 60 fresh comments, labelled by hand before any AI run on them: 35 neutral,
+  16 positive, 9 negative. 30 English, 27 Hinglish, 3 Devanagari.
+- **Runs:** main provider (Gemini 3.5 Flash-Lite, thinking low). Every run was complete
+  (60 of 60).
+
+| Average of 2 runs | c1 | c2 |
+|---|---|---|
+| Overall | **83.5%** (82, 85) | 83.0% (83, 83) |
+| 95% range of each run | 70–89%, 74–92% | 72–91%, 72–91% |
+| English (30) | 81.5% | 83.0% |
+| Hindi (30) | **85.0%** (83, 87) | 83.0% (83, 83) |
+| Macro F1 | 0.80 | 0.79 |
+| Negative recall (9) | 56% (5 of 9) | 56% (5 of 9) |
+| Negative precision | 100% | 100% |
+| Neutral recall (35) | 95.5% | 95.5% |
+| Positive recall (16) | 72% | 72% |
+
+**Decisions, by the rules written before labelling:**
+
+1. **The default prompt stays c1.** c2 does not beat c1 by 3 points: it is 0.5 points
+   lower overall and 2 points lower on Hindi.
+2. **NFR-10 is met with c1** on the fresh comments: 83.5% overall (bar 80%) and 85% on
+   Hindi (bar 70%). **ADR-0004 is confirmed.** One run's range starts at 70% and the other's
+   at 74%, so 60 comments cannot prove the overall score is above 80%. Quality is watched in
+   later runs.
+
+**Also noted:**
+
+- **Information only:** all 160 comments with c1 (answer key plus fresh). Overall is about
+  77–80% across the two runs, and Hindi about 79–81%. 100 of these were used for tuning, so
+  this decides nothing.
+- **Why the fresh comments score higher than the answer key:** the fresh set has fewer
+  borderline comments. The answer key held the hardest ones, and those were re-labelled once.
+  Both sets are small, so neither number is exact.
+- **Known weakness: complaints are under-counted.**
+  - Every run, with both prompts, found only 5 of the 9 negative comments. The other 4 were
+    called neutral.
+  - When the AI does say negative, it is always right (precision 100%).
+  - So reports will show a **lower share of negative comments** than people really wrote,
+    and red-flag alerts should not rely on the comment sentiment alone. This is recorded
+    in R5.
+  - Later ideas, one at a time: video titles as context, or thinking "medium".
+
 ## Next steps
 
 1. ~~Blind re-check of the answer key~~: done (above).
 2. ~~Comment prompt `c2`~~: done (Run 2). It ties with c1, and both go to step 4.
-3. **Fresh check (step 4):** label the 60 fresh comments, run c1 and c2, decide the default
-   prompt and ADR-0004. Do it before the iPhone run file expires (about 13 January).
+3. ~~Fresh check (step 4)~~: done. c1 stays the default, NFR-10 is met and ADR-0004 is
+   confirmed.
 4. **Backup batch size.** Find a batch size Groq answers reliably, then score it on all 100.
 5. **Video scoring**, once the 10 videos are labelled.
