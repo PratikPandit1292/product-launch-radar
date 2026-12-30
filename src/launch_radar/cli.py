@@ -5,16 +5,20 @@
     launch-radar comments "iPhone 17" --limit 3
     launch-radar topics "iPhone 17"
     launch-radar totals "iPhone 17"
+    launch-radar report "iPhone 17"
 
 Exit codes (the scheduler at M4 relies on them):
     0  the run finished (collect: the run file was written; extract and comments: every
        chosen video was handled, even if some pieces or batches failed: they are listed;
-       topics: the mapping was saved, or was already up to date; totals: the file was saved)
+       topics: the mapping was saved, or was already up to date; totals: the file was saved;
+       report: the report was saved, even if some topic cards failed: they are listed)
     1  the run failed: not enough quota, YouTube refused the request, no connection, an
        unreadable run file, or (extract, comments) every LLM provider ran out before the end,
-       or (topics, totals) a broken topics file, or (topics) no LLM answer could be used
+       or (topics, totals, report) a broken topics file, (topics) no LLM answer could be
+       used, or (report) every LLM provider ran out before the last card (the report is saved)
     2  the command was used wrongly: no API key, an empty product name, (extract,
-       comments) no run file for the product yet, or (topics, totals) nothing labelled yet
+       comments) no run file for the product yet, (topics, totals, report) nothing labelled
+       yet, or (report) no topics file yet
 Error messages are one line and never contain the API key.
 """
 
@@ -49,6 +53,7 @@ from launch_radar.extract import (
 from launch_radar.llm import LLMError
 from launch_radar.logging_setup import setup_logging
 from launch_radar.quota import QuotaExceededError, QuotaTracker
+from launch_radar.report import NoTopicsFileError, ReportResult, default_report_builder
 from launch_radar.topics import (
     OTHER,
     NoTopicNamesError,
@@ -97,6 +102,12 @@ class CommentRunning(Protocol):
     def run(
         self, source: RunComments, *, limit: int | None = None, redo: bool = False
     ) -> CommentSummary: ...
+
+
+class ReportBuilding(Protocol):
+    """What the CLI needs from a report builder, so tests can pass a fake one."""
+
+    def run(self, product: str) -> ReportResult: ...
 
 
 class TopicMerging(Protocol):
@@ -179,6 +190,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="count opinions per topic, source, language, sponsorship and day (no LLM)",
     )
     totals.add_argument("product", help='product name, e.g. "iPhone 17"')
+    report = commands.add_parser(
+        "report", help="write the report: a card per topic with numbers, reasons and links (LLM)"
+    )
+    report.add_argument("product", help='product name, e.g. "iPhone 17"')
     return parser
 
 
@@ -260,6 +275,9 @@ def main(
     ] = default_comment_runner,
     make_topic_merger: Callable[[Settings], TopicMerging] = default_topic_merger,
     count_totals: Callable[[str], Totals] = build_totals,
+    make_report_builder: Callable[
+        [Settings, Callable[[str], None]], ReportBuilding
+    ] = default_report_builder,
 ) -> int:
     out = out or sys.stdout
     err = err or sys.stderr
@@ -279,6 +297,8 @@ def main(
         return run_topics(args, product, settings, make_topic_merger, out, err)
     if args.command == "totals":
         return run_totals(product, count_totals, out, err)
+    if args.command == "report":
+        return run_report(product, settings, make_report_builder, out, err)
     if not settings.youtube_api_key:
         print("Error: YOUTUBE_API_KEY is not set. Add it to .env (see .env.example)", file=err)
         return EXIT_USAGE
@@ -597,4 +617,56 @@ def run_totals(
         print(f"Error: {exc}", file=err)
         return EXIT_FAILED
     print_totals(totals, out)
+    return EXIT_OK
+
+
+def print_report_result(r: ReportResult, out: TextIO) -> None:
+    print(f"Report      : {r.path}", file=out)
+    print(
+        f"Topic cards : {len(r.cards_new)} new, {len(r.cards_reused)} unchanged (no AI call), "
+        f"{len(r.failed)} not available",
+        file=out,
+    )
+    for topic, reason in r.failed.items():
+        print(f"Failed      : {topic}: {reason}", file=out)
+    for note in r.notes:
+        print(f"Note        : {note}", file=out)
+
+
+def run_report(
+    product: str,
+    settings: Settings,
+    make_builder: Callable[[Settings, Callable[[str], None]], ReportBuilding],
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    if not _llm_keys_ok(settings, err):
+        return EXIT_USAGE
+
+    def progress(line: str) -> None:
+        print(line, file=out, flush=True)
+
+    try:
+        result = make_builder(settings, progress).run(product)
+    except NothingToCountError:
+        print(
+            f"Error: nothing analysed or labelled for {product!r} yet. Run: "
+            f'launch-radar comments "{product}" and/or launch-radar extract "{product}"',
+            file=err,
+        )
+        return EXIT_USAGE
+    except NoTopicsFileError:
+        print(f'Error: no topics yet. Run: launch-radar topics "{product}"', file=err)
+        return EXIT_USAGE
+    except ValueError as exc:
+        print(f"Error: {exc}", file=err)
+        return EXIT_FAILED
+    except KeyboardInterrupt:
+        print("Stopped. Finished cards are not saved until the report is written.", file=err)
+        return EXIT_FAILED
+    print_report_result(result, out)
+    if result.stopped:
+        print(f"Error: stopped early, every LLM provider is out: {result.stopped}", file=err)
+        print("The report is saved without those cards; run again later.", file=err)
+        return EXIT_FAILED
     return EXIT_OK

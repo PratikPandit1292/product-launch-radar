@@ -16,6 +16,7 @@ from launch_radar.config import Settings
 from launch_radar.extract import ExtractSummary, RunVideos
 from launch_radar.llm import AllProvidersDownError
 from launch_radar.quota import QuotaExceededError
+from launch_radar.report import NoTopicsFileError, ReportResult
 from launch_radar.topics import NoTopicNamesError, TopicMap, TopicResult
 from launch_radar.totals import NothingToCountError, Totals
 
@@ -688,3 +689,82 @@ def test_totals_errors(error: Exception, code: int, message: str) -> None:
     got, _, err = run_totals_cli(count)
     assert got == code
     assert message in err
+
+
+# --- report ----------------------------------------------------------------------------
+
+
+class FakeReportBuilder:
+    def __init__(self, progress: Callable[[str], None], error: BaseException | None = None,
+                 stopped: str = "") -> None:
+        self.progress = progress
+        self.error = error
+        self.stopped = stopped
+        self.calls: list[str] = []
+
+    def run(self, product: str) -> ReportResult:
+        self.calls.append(product)
+        self.progress("[1/2] mileage: new card (gemini:m)")
+        if self.error is not None:
+            raise self.error
+        return ReportResult(product, Path("data/reports/phone-x/2026-12-30.md"),
+                            ["mileage"], ["design"], {"price": "gemini: refused"},
+                            self.stopped, ["mileage: dislikes: unknown source IDs dropped: C9"])
+
+
+def run_report_cli(
+    settings: Settings | None = None, error: BaseException | None = None, stopped: str = ""
+) -> tuple[int, str, str, list[FakeReportBuilder]]:
+    out, err = io.StringIO(), io.StringIO()
+    made: list[FakeReportBuilder] = []
+
+    def make(s: Settings, progress: Callable[[str], None]) -> FakeReportBuilder:
+        made.append(FakeReportBuilder(progress, error, stopped))
+        return made[-1]
+
+    code = main(["report", "Phone X"],
+                load_settings=lambda: settings or Settings(gemini_api_key=SECRET),
+                out=out, err=err, make_report_builder=make)
+    assert SECRET not in out.getvalue() + err.getvalue()
+    return code, out.getvalue(), err.getvalue(), made
+
+
+def test_report_prints_the_result() -> None:
+    code, out, err, made = run_report_cli()
+    assert (code, err, made[0].calls) == (EXIT_OK, "", ["Phone X"])
+    assert out.splitlines() == [
+        "[1/2] mileage: new card (gemini:m)",
+        "Report      : " + str(Path("data/reports/phone-x/2026-12-30.md")),
+        "Topic cards : 1 new, 1 unchanged (no AI call), 1 not available",
+        "Failed      : price: gemini: refused",
+        "Note        : mileage: dislikes: unknown source IDs dropped: C9",
+    ]
+
+
+def test_report_stopped_early_exits_1_but_is_saved() -> None:
+    code, out, err, _ = run_report_cli(stopped="all used up")
+    assert code == EXIT_FAILED
+    assert "Report      :" in out
+    assert "every LLM provider is out: all used up" in err
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "message"),
+    [
+        (NothingToCountError("none"), EXIT_USAGE, 'launch-radar comments "Phone X"'),
+        (NoTopicsFileError("none"), EXIT_USAGE, 'launch-radar topics "Phone X"'),
+        (ValueError("the topics file x is broken"), EXIT_FAILED, "topics file x is broken"),
+        (KeyboardInterrupt(), EXIT_FAILED, "Stopped."),
+    ],
+)
+def test_report_errors(error: BaseException, code: int, message: str) -> None:
+    got, _, err, _ = run_report_cli(error=error)
+    assert got == code
+    assert message in err
+
+
+def test_report_needs_an_llm_key() -> None:
+    code, _, err, made = run_report_cli(settings=Settings())
+    assert code == EXIT_USAGE
+    assert "no LLM key" in err
+    assert made == []

@@ -98,6 +98,8 @@ class RunFileInfo:
         self._runs: dict[str, dict[str, VideoInfo] | None] = {}
 
     def get(self, run_file: str, video_id: str) -> VideoInfo:
+        if not run_file:
+            return VideoInfo(None, "unknown")
         if run_file not in self._runs:
             self._runs[run_file] = self._read(run_file)
         videos = self._runs[run_file]

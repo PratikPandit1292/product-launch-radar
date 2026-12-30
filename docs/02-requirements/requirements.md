@@ -37,6 +37,7 @@ Each requirement is a "shall" sentence that can be checked yes or no. Priority: 
 | FR-20 | The system shall provide a read-only dashboard with overview, aspect scores, video list with evidence quotes, timeline, and alerts. | S |
 | FR-21 | The system shall stop collecting automatically after 28 days and mark the product `completed`. | M |
 | FR-22 | Every statement in a report shall link back to a source video or comment. | M |
+| FR-23 | For each standard aspect, a report shall give a short summary of why people feel the way they do: the main reasons for negative and positive opinions and the main requests, each point linked to the comments and videos it is based on (FR-22). Counts and quotes come from the data, never from the LLM. | M |
 
 ## 2.2 Non-functional requirements
 

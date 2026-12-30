@@ -12,6 +12,7 @@
 | **Extraction** | id, source_type (`video`/`comment`), source_id, aspects (JSON), overall_sentiment, claims (JSON), red_flags (JSON), model, prompt_version, created_at |
 | **AspectMap** | product_id, aspect (standard name, or `other`), member (free-form name), model, prompt_version, created_at, updated_at (ADR-0006; a JSON file per product until M4) |
 | **AspectScore** | product_id, date, aspect, language, source (`video`/`comment`), group (`sponsored`/`organic`/`unknown`), positive, neutral, negative. Counts opinions: one per (item, aspect, sentiment). Only leaf rows are stored; totals over all languages, sources or groups are added up when read. A comment's group is its video's. Until M4: `data/totals/<product>.json`, rebuilt from scratch on every run, also holding the same counts per item without an aspect (overall sentiment) and red flags per type |
+| **TopicCard** | product_id, aspect, summary, dislikes / likes / requests (JSON: point text plus the cited sources), comments_sent, comments_total, model, prompt_version, fingerprint (of the exact sources sent), created_at (FR-23; until M4 `data/reports/<product>/cards.json`, holding quotes, so purged after 30 days) |
 | **Alert** | id, product_id, run_id, type, severity, message, evidence_refs, sent_at |
 | **Report** | id, product_id, kind (`weekly`/`final`), period, content, sent_at |
 
@@ -27,6 +28,7 @@
 - `comment_id` is unique per video.
 - One AspectMap row per (product, member): each free-form name belongs to exactly one standard aspect.
 - One AspectScore per (product, date, aspect, language, source, group).
+- One current TopicCard per (product, aspect): it is written again only when its fingerprint changes.
 - One weekly Report per (product, week number).
 
 ## 5.4 Raw versus derived
