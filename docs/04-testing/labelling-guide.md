@@ -100,3 +100,23 @@ These comments were never used to tune a prompt, so they give the fair, final sc
 
 You may watch at 2× speed or skip around. You do not have to finish the whole video if the
 verdict is clear.
+
+### What was used in the end: every feature (2026-12-30)
+
+Three topics proved too thin, and the verdict is not always at the end, so the 10 videos
+were labelled **feature by feature** instead (the sheet's topic columns were not used):
+
+1. The transcript is read in ten parts (0–10%, 10–20%, …). In each part, every feature the
+   reviewer judges is marked positive, negative or average (`neutral`), in a few of our own
+   words ("city mileage", "no ventilated seats"). Never copy the reviewer's sentence.
+2. The video then gets its `overall` label (as above) and three lists: positive, negative,
+   average.
+3. Video 1 was labelled by the project owner alone. Videos 2–10 were drafted by Claude in the
+   same style from the transcripts, then read and corrected by the owner. A draft not yet
+   checked is marked `claude, awaiting human check` and cannot be saved.
+4. Each feature gets one standard topic of its product (`data/topics/<product>.json`). The
+   topics are put on by a person, not by the LLM, because the LLM's work is what is tested.
+   Vague items (waiting period, box contents) go to `other`, which is not scored.
+5. `python -m launch_radar.videoscore save` checks the draft
+   (`data/eval/labelling/video_labels_draft.json`) and writes `eval/labels/videos.csv` and
+   `eval/labels/video_aspects.csv`.

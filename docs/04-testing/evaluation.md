@@ -348,6 +348,61 @@ not catch; the check is kept narrow, so a superlative such as "the most powerful
 is not sent back. Each card reads at most 120 comments (most-liked, balanced by sentiment)
 within a character budget, and says so.
 
+## Video scoring: baseline (2026-12-30)
+
+**Question:** does the LLM read a whole review the way a person does? The reviewer numbers
+in the report (FR-16) come only from video extractions, so this checks them.
+
+**Answer key:** the 10 comparison videos (6 XUV 3XO, 4 iPhone 17; 5 English, 5 Hindi),
+labelled feature by feature (`labelling-guide.md`): 223 features, each with a standard topic
+and positive / average (`neutral`) / negative. Every video's overall verdict is positive.
+
+**Method (no LLM call):** `python -m launch_radar.videoscore` reads the saved extractions
+(transcript prompt v2, Gemini Flash-Lite). Per video, both sides become a set of
+*opinions*, one (standard topic, sentiment) pair each, such as "mileage negative". The LLM's
+aspect names go through the product's topics file, so words never have to match. `other`
+is left out on both sides (8 features). The 3 iPhone videos not extracted before were
+extracted for this, and the iPhone topics file was made (`launch-radar topics`); one hand
+fix there moved "colours" from display to design.
+
+| Group | Videos | Topics found | Topics right | Opinions found (recall) | Opinions right (precision) | F1 |
+|---|---|---|---|---|---|---|
+| All | 10 | 79% (69/87, 70–86%) | 95% (69/73, 87–98%) | 59% (79/135, 50–66%) | 90% (79/88, 82–95%) | 71% |
+| English | 5 | 81% (35/43) | 92% (35/38) | 61% (40/66, 49–71%) | 83% (40/48, 70–91%) | 70% |
+| Hindi | 5 | 77% (34/44) | 97% (34/35) | 57% (39/69, 45–68%) | 98% (39/40, 87–100%) | 72% |
+| XUV 3XO | 6 | 73% (37/51) | 92% (37/40) | 55% (42/77, 43–65%) | 84% (42/50, 71–92%) | 66% |
+| iPhone 17 | 4 | 89% (32/36) | 97% (32/33) | 64% (37/58, 51–75%) | 97% (37/38, 87–100%) | 77% |
+
+| Sentiment | Found (recall) | Right (precision) |
+|---|---|---|
+| positive | 82% (63/77, 72–89%) | 94% (63/67, 86–98%) |
+| average (neutral) | 10% (4/39, 4–24%) | 100% (4/4) |
+| negative | 63% (12/19, 41–81%) | 71% (12/17, 47–87%) |
+
+Overall label: 10 of 10, which says little because every video is positive.
+
+**What the numbers say:**
+- **What it says is right (90%), but it says less than a person.** It finds 4 in 5 of the
+  topics a reviewer covers, and 59% of the opinions. Hindi is no worse than English.
+- **It almost never says "average".** Of 56 missed opinions, 33 are on a topic the LLM did
+  mention, but with another sentiment, mostly positive where the person wrote average
+  ("design same as last year", "boot space okay for the size"). The extraction form keeps
+  one sentiment per aspect name, so a mixed topic tends to come out as its main tone.
+- **Complaints: 63% found** (12 of 19), close to the comments' negative recall. Missed ones
+  include city mileage (10–13 km/l against 20.1 claimed), no diesel automatic, and the
+  three-cylinder petrol: short remarks inside long, positive reviews.
+- **Some "extras" are gaps in the answer key, not LLM mistakes.** Video 1 (the shortest
+  hand list) has 4 of the 9 extras, such as seats "a bit too snug" and a small boot, which
+  the reviewer does say.
+- Opinions in one video are not independent, so the ranges are a rough guide; 10 videos is a
+  small sample.
+
+**Decision:** baseline only, no pass bar yet. The reviewer side of the report can be trusted
+for *what* is said (precision 90%) but undercounts average and some negative points. Ideas
+for later, one at a time and measured with this same answer key: let the form hold two
+sentiments for one aspect (or a "mixed" note), and a prompt rule to list every drawback,
+even a small one.
+
 ## Next steps
 
 1. ~~Blind re-check of the answer key~~: done (above).
@@ -357,4 +412,5 @@ within a character budget, and says so.
 4. ~~Backup for comments~~: done (step 5). Groq with reasoning low labels 50-comment batches,
    at 81.5% overall and 83.5% Hindi on the fresh comments.
 5. ~~Topic cards~~: done (above).
-6. **Video scoring**, once the 10 videos are labelled.
+6. ~~Video scoring~~: done (baseline above).
+7. **Close M3** (changelog, summary), then M4.
