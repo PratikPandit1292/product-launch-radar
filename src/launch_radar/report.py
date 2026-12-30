@@ -76,6 +76,7 @@ from launch_radar.totals import (
     DEFAULT_TOTALS_DIR,
     FEW,
     UNMAPPED,
+    Split,
     Totals,
     build_totals,
     split,
@@ -655,6 +656,59 @@ def headline(totals: Totals) -> list[str]:
     return lines
 
 
+GROUP_NAMES = {"sponsored": "Sponsored", "organic": "Organic", "unknown": "Unknown"}
+SPONSOR_RULE_NOTE = (
+    "Sponsorship is found by rules (FR-11) that look for a disclosure such as \"#ad\", "
+    "\"sponsored\" or \"paid promotion\" in a video's title and description. Promotion that "
+    "is not disclosed (for example a dealer's or a consultancy's plug) is not detected, so "
+    "\"organic\" means \"no disclosure found\"."
+)
+
+
+def _split_cell(part: Split) -> str:
+    if part.total == 0:
+        return "none"
+    return (f"{part.total}: {_pct(part.share('positive'))} positive · "
+            f"{_pct(part.share('neutral'))} neutral · {_pct(part.share('negative'))} negative"
+            + (" (few)" if part.few else ""))
+
+
+def paid_vs_organic(totals: Totals) -> list[str]:
+    """US-04: the reviewers' verdicts and the audience's comments, split by the video's
+    sponsorship group (FR-11). Counted by code from the totals, never by the LLM."""
+    overall = totals.overall_rows
+    sponsored = int(totals.record["based_on"].get("sponsored_videos", 0))
+    lines = ["## Paid vs organic reviews", ""]
+    if sponsored == 0:
+        lines += [
+            "No video was found to be sponsored, so every review is counted as organic and "
+            "there is nothing to compare.",
+            "",
+            SPONSOR_RULE_NOTE,
+            "",
+        ]
+        return lines
+    lines += [
+        f"{sponsored} video{'s' if sponsored != 1 else ''} found to be sponsored. Reviews are "
+        "each video's overall verdict; comments are the audience under those videos.",
+        "",
+        "| Group | Reviews | Audience comments |",
+        "|---|---|---|",
+    ]
+    for group, name in GROUP_NAMES.items():
+        reviews = split(overall, source="video", group=group)
+        comments = split(overall, source="comment", group=group)
+        if group == "unknown" and reviews.total + comments.total == 0:
+            continue
+        lines.append(f"| {name} | {_split_cell(reviews)} | {_split_cell(comments)} |")
+    lines += [
+        "",
+        f"*'few' means under {FEW} opinions, too few to trust.* {SPONSOR_RULE_NOTE}",
+        "",
+    ]
+    return lines
+
+
 def _red_flag_lines(flags: Sequence[RedFlagItem]) -> list[str]:
     if not flags:
         return ["None reported.", ""]
@@ -715,6 +769,7 @@ def render_report(
         ]
     other = split(totals.aspect_rows, aspect=OTHER).total
     unmapped = split(totals.aspect_rows, aspect=UNMAPPED).total
+    lines += paid_vs_organic(totals)
     lines += ["## Red flags", "", *_red_flag_lines(red_flags)]
     lines += [
         "## How this was made, and its limits",
@@ -726,7 +781,8 @@ def render_report(
         "sentiment included). Quotes are copied from the comments, never written by AI.",
         f"- Not shown as topics: {other} vague opinions ('other')"
         + (f" and {unmapped} not yet placed in a topic" if unmapped else "") + ".",
-        f"- Sponsored videos found: {based['sponsored_videos']} (FR-11 rules).",
+        f"- Sponsored videos found: {based['sponsored_videos']} (FR-11 rules; see "
+        "\"Paid vs organic reviews\").",
         "",
     ]
     return "\n".join(lines)

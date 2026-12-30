@@ -29,6 +29,7 @@ from launch_radar.report import (
     headline,
     load_cards,
     load_evidence,
+    paid_vs_organic,
     purge_old_reports,
     select_comments,
     select_reviewer_quotes,
@@ -331,6 +332,55 @@ def test_headline_is_built_from_the_counts() -> None:
         "- Reviewers vs audience: 75% of 4 video reviews are positive, against 25% of 40 "
         "comments",
     ]
+
+
+def grouped(source: str, group: str, pos: int, neu: int, neg: int) -> dict[str, Any]:
+    return score(None, source, pos, neu, neg) | {"group": group}
+
+
+def test_paid_vs_organic_splits_reviews_and_comments_by_group() -> None:
+    record = {
+        "based_on": {"sponsored_videos": 2},
+        "aspect_scores": [],
+        "overall_scores": [
+            grouped("video", "sponsored", 2, 0, 0),
+            grouped("comment", "sponsored", 10, 5, 5),
+            grouped("video", "organic", 15, 3, 2),
+            grouped("comment", "organic", 30, 50, 20),
+            grouped("comment", "organic", 0, 0, 0),
+        ],
+    }
+    lines = paid_vs_organic(Totals("Phone X", Path("t.json"), record))
+    assert lines[:2] == ["## Paid vs organic reviews", ""]
+    assert "2 videos found to be sponsored." in lines[2]
+    assert ("| Sponsored | 2: 100% positive · 0% neutral · 0% negative (few) | "
+            "20: 50% positive · 25% neutral · 25% negative |") in lines
+    assert ("| Organic | 20: 75% positive · 15% neutral · 10% negative | "
+            "100: 30% positive · 50% neutral · 20% negative |") in lines
+    assert not any(line.startswith("| Unknown") for line in lines)  # empty group left out
+    assert any("not disclosed" in line for line in lines)
+
+
+def test_paid_vs_organic_shows_unknown_and_none() -> None:
+    record = {
+        "based_on": {"sponsored_videos": 1},
+        "aspect_scores": [],
+        "overall_scores": [grouped("video", "sponsored", 0, 1, 0),
+                           grouped("comment", "unknown", 1, 0, 0)],
+    }
+    lines = paid_vs_organic(Totals("Phone X", Path("t.json"), record))
+    assert "1 video found to be sponsored." in lines[2]
+    assert "| Organic | none | none |" in lines
+    assert "| Unknown | none | 1: 100% positive · 0% neutral · 0% negative (few) |" in lines
+
+
+def test_paid_vs_organic_explains_when_nothing_is_sponsored() -> None:
+    record = {"based_on": {"sponsored_videos": 0}, "aspect_scores": [],
+              "overall_scores": [grouped("video", "organic", 3, 0, 0)]}
+    lines = paid_vs_organic(Totals("Phone X", Path("t.json"), record))
+    assert lines[2].startswith("No video was found to be sponsored")
+    assert not any(line.startswith("|") for line in lines)
+    assert any("not disclosed" in line for line in lines)
 
 
 # --- the builder ------------------------------------------------------------------------------
