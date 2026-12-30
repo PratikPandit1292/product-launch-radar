@@ -3,14 +3,17 @@
     launch-radar collect "iPhone 17" -k camera -k battery
     launch-radar extract "iPhone 17" --limit 3
     launch-radar comments "iPhone 17" --limit 3
+    launch-radar topics "iPhone 17"
 
 Exit codes (the scheduler at M4 relies on them):
     0  the run finished (collect: the run file was written; extract and comments: every
-       chosen video was handled, even if some pieces or batches failed: they are listed)
+       chosen video was handled, even if some pieces or batches failed: they are listed;
+       topics: the mapping was saved, or was already up to date)
     1  the run failed: not enough quota, YouTube refused the request, no connection, an
-       unreadable run file, or (extract, comments) every LLM provider ran out before the end
-    2  the command was used wrongly: no API key, an empty product name, or (extract,
-       comments) no run file for the product yet
+       unreadable run file, or (extract, comments) every LLM provider ran out before the end,
+       or (topics) a broken topics file or no LLM answer could be used
+    2  the command was used wrongly: no API key, an empty product name, (extract,
+       comments) no run file for the product yet, or (topics) nothing labelled yet
 Error messages are one line and never contain the API key.
 """
 
@@ -42,8 +45,15 @@ from launch_radar.extract import (
     find_latest_run,
     load_run_videos,
 )
+from launch_radar.llm import LLMError
 from launch_radar.logging_setup import setup_logging
 from launch_radar.quota import QuotaExceededError, QuotaTracker
+from launch_radar.topics import (
+    OTHER,
+    NoTopicNamesError,
+    TopicResult,
+    default_topic_merger,
+)
 from launch_radar.transcripts import YouTubeTranscriptProvider
 from launch_radar.youtube import YouTubeClient, error_reason
 
@@ -77,6 +87,12 @@ class CommentRunning(Protocol):
     def run(
         self, source: RunComments, *, limit: int | None = None, redo: bool = False
     ) -> CommentSummary: ...
+
+
+class TopicMerging(Protocol):
+    """What the CLI needs from a topic merger, so tests can pass a fake one."""
+
+    def run(self, product: str, *, fresh: bool = False) -> TopicResult: ...
 
 
 def default_collector(settings: Settings) -> RunsCollection:
@@ -138,6 +154,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     comments.add_argument(
         "--run", type=Path, metavar="PATH", help="run file to use (default: the newest)"
+    )
+    topics = commands.add_parser(
+        "topics", help="merge one product's topic names into 6 to 10 standard topics (LLM)"
+    )
+    topics.add_argument("product", help='product name, e.g. "iPhone 17"')
+    topics.add_argument(
+        "--fresh",
+        action="store_true",
+        help="group every name from scratch instead of keeping the saved topics",
     )
     return parser
 
@@ -218,6 +243,7 @@ def main(
     make_comment_runner: Callable[
         [Settings, Callable[[str], None]], CommentRunning
     ] = default_comment_runner,
+    make_topic_merger: Callable[[Settings], TopicMerging] = default_topic_merger,
 ) -> int:
     out = out or sys.stdout
     err = err or sys.stderr
@@ -233,6 +259,8 @@ def main(
         return run_extract(args, product, settings, make_runner, runs_dir, out, err)
     if args.command == "comments":
         return run_comments(args, product, settings, make_comment_runner, runs_dir, out, err)
+    if args.command == "topics":
+        return run_topics(args, product, settings, make_topic_merger, out, err)
     if not settings.youtube_api_key:
         print("Error: YOUTUBE_API_KEY is not set. Add it to .env (see .env.example)", file=err)
         return EXIT_USAGE
@@ -258,11 +286,8 @@ def main(
     return EXIT_OK
 
 
-def _llm_run_file(
-    args: argparse.Namespace, product: str, settings: Settings, runs_dir: Path, err: TextIO
-) -> Path | None:
-    """The run file to analyse, after checking an LLM key is set; None (message printed)
-    when the command cannot start."""
+def _llm_keys_ok(settings: Settings, err: TextIO) -> bool:
+    """False (message printed) when no LLM key is set; warns when only the backup is."""
     providers = available_providers(settings)
     if not providers:
         print(
@@ -270,9 +295,19 @@ def _llm_run_file(
             "(see .env.example)",
             file=err,
         )
-        return None
+        return False
     if MAIN not in providers:
         print("Warning: GEMINI_API_KEY is not set, so only the backup (Groq) is used", file=err)
+    return True
+
+
+def _llm_run_file(
+    args: argparse.Namespace, product: str, settings: Settings, runs_dir: Path, err: TextIO
+) -> Path | None:
+    """The run file to analyse, after checking an LLM key is set; None (message printed)
+    when the command cannot start."""
+    if not _llm_keys_ok(settings, err):
+        return None
     run_path: Path | None = args.run or find_latest_run(product, runs_dir)
     if run_path is None or not run_path.is_file():
         where = run_path or runs_dir
@@ -394,4 +429,58 @@ def run_comments(
         print(f"Error: stopped early, every LLM provider is out: {summary.stopped}", file=err)
         print("Finished videos are saved; run again later to continue.", file=err)
         return EXIT_FAILED
+    return EXIT_OK
+
+
+def print_topic_result(r: TopicResult, out: TextIO) -> None:
+    mentions = sum(r.counts.values())
+    sent = (
+        f"grouped by {r.model}" if r.model else "nothing new, so nothing was sent to the LLM"
+    )
+    print(f"Topics file : {r.path}", file=out)
+    print(
+        f"Names       : {len(r.counts)} different ({mentions} uses), {r.new_names} new, {sent}",
+        file=out,
+    )
+    print(f"Topics      : {len(r.topic_map.topics)} standard topics, plus '{OTHER}'", file=out)
+    totals = r.topic_counts()
+    width = max(len(name) for name in totals)
+    groups = [*r.topic_map.topics.items(), (OTHER, r.topic_map.other)]
+    for topic, members in sorted(groups, key=lambda g: (g[0] == OTHER, -totals[g[0]], g[0])):
+        used = sorted((m for m in members if r.counts[m]), key=lambda m: (-r.counts[m], m))
+        listed = ", ".join(f"{m} {r.counts[m]}" for m in used) or "-"
+        print(f"  {topic:<{width}}  {totals[topic]:>4}  {listed}", file=out)
+    for note in r.notes:
+        print(f"Note        : {note}", file=out)
+
+
+def run_topics(
+    args: argparse.Namespace,
+    product: str,
+    settings: Settings,
+    make_merger: Callable[[Settings], TopicMerging],
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    if not _llm_keys_ok(settings, err):
+        return EXIT_USAGE
+    try:
+        result = make_merger(settings).run(product, fresh=args.fresh)
+    except NoTopicNamesError:
+        print(
+            f"Error: nothing labelled for {product!r} yet. Run: "
+            f'launch-radar extract "{product}" and/or launch-radar comments "{product}"',
+            file=err,
+        )
+        return EXIT_USAGE
+    except LLMError as exc:
+        print(f"Error: could not group the topics: {exc}", file=err)
+        return EXIT_FAILED
+    except ValueError as exc:
+        print(f"Error: {exc}", file=err)
+        return EXIT_FAILED
+    except KeyboardInterrupt:
+        print("Stopped. The saved topics file was not changed.", file=err)
+        return EXIT_FAILED
+    print_topic_result(result, out)
     return EXIT_OK

@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeVar
 
 from pydantic import (
     AfterValidator,
@@ -263,12 +263,21 @@ def _unfence(text: str) -> str:
     return fenced.group(1) if fenced else stripped
 
 
-def parse_extraction(text: str) -> VideoExtraction:
-    """Read the LLM's raw answer. Tolerates a ```json fence around it."""
+FormT = TypeVar("FormT", bound=BaseModel)
+
+
+def parse_json_form(form: type[FormT], text: str) -> FormT:
+    """Read an LLM answer into any form, tolerating a ```json fence around it. Raises
+    `ExtractionFormatError` with short problems for a retry prompt."""
     try:
-        return VideoExtraction.model_validate_json(_unfence(text))
+        return form.model_validate_json(_unfence(text))
     except ValidationError as exc:
         raise ExtractionFormatError([_describe(e) for e in exc.errors()]) from None
+
+
+def parse_extraction(text: str) -> VideoExtraction:
+    """Read the LLM's raw answer. Tolerates a ```json fence around it."""
+    return parse_json_form(VideoExtraction, text)
 
 
 def _numbers(values: list[int]) -> str:
@@ -278,10 +287,7 @@ def _numbers(values: list[int]) -> str:
 def parse_comment_batch(text: str, count: int) -> CommentBatch:
     """Read the answer for a batch of `count` numbered comments: the form must fit, and
     every number from 1 to `count` must appear exactly once. Items come back sorted."""
-    try:
-        batch = CommentBatch.model_validate_json(_unfence(text))
-    except ValidationError as exc:
-        raise ExtractionFormatError([_describe(e) for e in exc.errors()]) from None
+    batch = parse_json_form(CommentBatch, text)
     numbers = [item.n for item in batch.items]
     problems: list[str] = []
     missing = sorted(set(range(1, count + 1)) - set(numbers))
