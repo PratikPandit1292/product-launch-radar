@@ -16,6 +16,15 @@
 | **Alert** | id, product_id, run_id, type, severity, message, evidence_refs, sent_at |
 | **Report** | id, product_id, kind (`weekly`/`final`), period, content, sent_at |
 
+### Tables (M4 step 1, migration 0001)
+Nine tables exist: `products`, `runs`, `videos`, `transcripts`, `comments`, `extractions`, `topic_map` (AspectMap), `aspect_scores`, `topic_cards`. Alert and Report follow in M5 as a new migration. The exact columns are in `src/launch_radar/db/models.py`. Differences from the list above:
+- `products.slug` is the short name used in file paths, and is unique.
+- `videos`, `transcripts` and `comments` have `fetched_at`, which the 30-day purge (NFR-07) will use. Deleting a video deletes its transcript and comments, but not its extractions.
+- `transcripts` and `comments` point to the video row (`video_ref`), because the same YouTube video may belong to two products.
+- `extractions` has `product_id`, for the same reason.
+- `aspect_scores`: the group column is `sponsor_group` (`group` is a reserved SQL word) and the date is `day`. An empty `day` means the date is unknown; an empty `aspect` means the item's overall sentiment.
+- `topic_cards` also has `notes` and `reviewer_quotes_sent`.
+
 ## 5.2 Relationships
 - One Product has many Runs, Videos, AspectMap rows, AspectScores, Alerts, Reports.
 - An AspectMap row maps one free-form aspect name (from Extractions) to one standard aspect.
@@ -24,10 +33,14 @@
 - An Alert points to the Run that produced it and the items that triggered it.
 
 ## 5.3 Uniqueness
+The database enforces these rules, so a repeated run cannot add a row twice.
+- `products.slug` is unique.
 - `video_id` is unique per product.
+- One Transcript per video.
+- One Extraction per (product, source type, source, prompt version).
 - `comment_id` is unique per video.
 - One AspectMap row per (product, member): each free-form name belongs to exactly one standard aspect.
-- One AspectScore per (product, date, aspect, language, source, group).
+- One AspectScore per (product, date, aspect, language, source, group). Empty dates and aspects count as equal here, so they cannot repeat either.
 - One current TopicCard per (product, aspect): it is written again only when its fingerprint changes.
 - One weekly Report per (product, week number).
 

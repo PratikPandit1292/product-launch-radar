@@ -8,3 +8,5 @@ def setup_logging(level: str = "INFO") -> None:
         format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
     )
     logging.getLogger().setLevel(level.upper())
+    # Alembic reports its inner steps as INFO; `launch-radar db` prints the result itself.
+    logging.getLogger("alembic").setLevel(logging.WARNING)

@@ -14,6 +14,7 @@ def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("YOUTUBE_API_KEY", raising=False)
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
 
 
 def write_env(tmp_path: Path, text: str) -> Path:
@@ -97,3 +98,11 @@ def test_reads_gemini_key_from_file_and_terminal(
     assert Settings.from_env(env_file).gemini_api_key == "gemini-from-file"
     monkeypatch.setenv("GEMINI_API_KEY", "gemini-from-terminal")
     assert Settings.from_env(env_file).gemini_api_key == "gemini-from-terminal"
+
+
+def test_reads_database_url_and_hides_it_when_printed(tmp_path: Path) -> None:
+    file = tmp_path / "test.env"
+    file.write_text("DATABASE_URL=postgresql://u:s3cret@localhost/db\n", encoding="utf-8")
+    settings = Settings.from_env(file)
+    assert settings.database_url == "postgresql://u:s3cret@localhost/db"
+    assert "s3cret" not in repr(settings)

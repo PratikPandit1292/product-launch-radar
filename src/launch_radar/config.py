@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import dotenv_values
@@ -20,6 +20,7 @@ class Settings:
     youtube_api_key: str = ""
     groq_api_key: str = ""
     gemini_api_key: str = ""
+    database_url: str = field(default="", repr=False)  # holds a password
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = DEFAULT_ENV_FILE) -> Settings:
@@ -37,4 +38,5 @@ class Settings:
             youtube_api_key=values.get("YOUTUBE_API_KEY") or "",
             groq_api_key=values.get("GROQ_API_KEY") or "",
             gemini_api_key=values.get("GEMINI_API_KEY") or "",
+            database_url=values.get("DATABASE_URL") or "",
         )

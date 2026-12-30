@@ -7,6 +7,11 @@ Every pull request adds one line under **[Unreleased]**.
 
 ## [Unreleased]
 
+### Added
+- PostgreSQL foundation: 9 tables built by migration 0001, `launch-radar db upgrade` and
+  `launch-radar db status`, and database tests on a real PostgreSQL in CI. The other commands
+  still use JSON files (ADR-0003 accepted, M4 step 1).
+
 ## [0.3.0] - 2026-12-30: M3, aggregation and evaluation
 
 Summary and numbers: `docs/05-project/m3-summary.md`.

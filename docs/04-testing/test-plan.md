@@ -6,7 +6,7 @@ Duration parser, cache key builder, sponsorship rule, relevance filter, text cle
 ## 7.2 Integration tests
 - Recorded API responses (fixtures) replay YouTube and LLM calls, so tests use **zero quota**.
 - One optional real "smoke" test per source, run manually, not in CI.
-- Database tests against a temporary Postgres (Docker) from Checkpoint 3.
+- Database tests run on a real PostgreSQL, because the unique rules and JSONB need one. In CI it is a temporary PostgreSQL 18 service, and a skipped database test fails the build (`REQUIRE_DB_TESTS=1`). On the laptop they use `TEST_DATABASE_URL` and are skipped when it is not set. They delete every table, so they refuse a database whose name does not end in `_test`, and never read `DATABASE_URL`.
 
 ## 7.3 Failure-case tests
 No captions, transcripts blocked, comments disabled, invalid API key, quota exceeded, empty search results, deleted or private video, LLM invalid JSON (retry then mark failed), LLM timeout, SMTP failure.

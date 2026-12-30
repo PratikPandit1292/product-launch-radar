@@ -54,7 +54,7 @@ docs/
 |---|---|---|
 | D1 | Sentiment target measured as **accuracy ≥ 80% overall**, and **≥ 70% on Hindi/Hinglish** comments, reported alongside macro F1 | |
 | D2 | Evaluation set: 100 hand-labelled comments (at least 30 in Hindi or Hinglish), plus 10 hand-labelled videos | |
-| D3 | Stack: Python, FastAPI, APScheduler, PostgreSQL (from Checkpoint 3), React + TypeScript + Tailwind + Recharts | |
+| D3 | Stack: Python, FastAPI, APScheduler, PostgreSQL (from Checkpoint 3), React + TypeScript + Tailwind + Recharts | M4 (2026-12-30): Windows Task Scheduler instead of APScheduler; PostgreSQL confirmed (ADR-0003) |
 | D4 | Spike alert rule: negative share of new items today is ≥ 2 standard deviations above the 7-day average, with at least 10 new items; OR any red-flag topic (fake/counterfeit, safety, defect) appears | |
 | D5 | Store no commenter names or IDs (data minimization) | |
 | D6 | Raw API data (titles, comment text, transcripts, metadata) is deleted or refreshed within 30 days of collection. Derived aggregates are kept beyond that only if you accept YouTube's derived-metrics amendment; otherwise they are deleted too. `[VERIFY policy]` | |
