@@ -348,6 +348,15 @@ not catch; the check is kept narrow, so a superlative such as "the most powerful
 is not sent back. Each card reads at most 120 comments (most-liked, balanced by sentiment)
 within a character budget, and says so.
 
+**Second product (iPhone 17, 2026-12-30):** 3,523 comments and 27 reviews, 10 cards (one
+moved to the Groq backup when Gemini was busy). Check by hand: the first complaint of each
+card (9 points; storage had none) against every source it cites. 8 of 9 points fully
+supported and 1 partly; 49 of 53 citations (92%) say the point. The partly supported point
+("base camera not as good") cited a comment about the iPhone 17 Air: 6% of iPhone comments
+are about related models (R11). The 4 weak citations are 1 other-model comment and 3
+positive or question comments under a complaint. Those 3 are never shown as quotes,
+because code shows a complaint's negative quotes first; the other-model comment is shown.
+
 ## Video scoring: baseline (2026-12-30)
 
 **Question:** does the LLM read a whole review the way a person does? The reviewer numbers
@@ -413,4 +422,4 @@ even a small one.
    at 81.5% overall and 83.5% Hindi on the fresh comments.
 5. ~~Topic cards~~: done (above).
 6. ~~Video scoring~~: done (baseline above).
-7. **Close M3** (changelog, summary), then M4.
+7. ~~Close M3~~: done (`docs/05-project/m3-summary.md`). Next: M4.
