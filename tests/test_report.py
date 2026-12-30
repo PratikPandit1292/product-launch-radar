@@ -1,0 +1,466 @@
+import json
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from launch_radar.config import Settings
+from launch_radar.extraction import ExtractionFormatError, parse_json_form
+from launch_radar.llm import LLMReply, LLMRequestError, ProviderExhaustedError, Turn
+from launch_radar.prompts import SUMMARY_PROMPT_VERSION
+from launch_radar.report import (
+    CARDS_FILE,
+    MAX_POINTS,
+    REPORT_PROVIDERS,
+    Card,
+    CardAnswer,
+    CardWriter,
+    NoTopicsFileError,
+    Point,
+    ReportBuilder,
+    Source,
+    build_sample,
+    check_points,
+    default_report_builder,
+    escape,
+    fingerprint,
+    headline,
+    load_cards,
+    load_evidence,
+    purge_old_reports,
+    select_comments,
+    select_reviewer_quotes,
+)
+from launch_radar.topics import TopicMap
+from launch_radar.totals import NothingToCountError, Totals
+
+NOW = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+SLUG = "phone-x"
+
+
+def src(item_id: str, sentiment: str = "negative", likes: int = 0, text: str = "",
+        kind: str = "comment", video_id: str = "v1") -> Source:
+    return Source("comment" if kind == "comment" else "video", item_id, video_id,
+                  text or f"text of {item_id}", sentiment, likes)
+
+
+# --- the evidence ----------------------------------------------------------------------
+
+
+def a_topic_map() -> TopicMap:
+    return TopicMap("Phone X", {"camera": ["camera", "photos"], "battery": ["battery"]},
+                    ["overall"], "gemini:m", "t1", "2026-12-30T09:00:00+00:00",
+                    "2026-12-30T09:00:00+00:00")
+
+
+class Data:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.extractions = root / "extractions"
+        self.folder = self.extractions / SLUG
+        self.folder.mkdir(parents=True)
+
+    def comments(self, video_id: str, rows: list[dict[str, Any]]) -> None:
+        record = {"video_id": video_id, "run_file": "", "comments": rows}
+        (self.folder / f"{video_id}.comments.json").write_text(json.dumps(record),
+                                                                encoding="utf-8")
+
+    def video(self, video_id: str, aspects: list[tuple[str, str, str]], *,
+              status: str = "ok", red_flags: list[dict[str, str]] | None = None) -> None:
+        record = {"video_id": video_id, "language": "en", "status": status, "run_file": "",
+                  "combined": {"overall_sentiment": "positive", "claims": [],
+                               "aspects": [{"name": n, "sentiment": s, "evidence": e}
+                                           for n, s, e in aspects],
+                               "red_flags": red_flags or []}}
+        (self.folder / f"{video_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def topics(self) -> None:
+        folder = self.root / "topics"
+        folder.mkdir(exist_ok=True)
+        (folder / f"{SLUG}.json").write_text(json.dumps(a_topic_map().to_record()),
+                                             encoding="utf-8")
+
+
+def row(cid: str, sentiment: str, aspects: list[tuple[str, str]], *, likes: int = 0,
+        status: str = "ok", red_flag: str | None = None, text: str = "") -> dict[str, Any]:
+    return {"comment_id": cid, "text": text or f"comment {cid}", "language": "en",
+            "like_count": likes, "published_at": "2026-10-14T10:00:00Z", "status": status,
+            "sentiment": sentiment, "red_flag": red_flag,
+            "aspects": [{"name": n, "sentiment": s} for n, s in aspects]}
+
+
+@pytest.fixture
+def data(tmp_path: Path) -> Data:
+    d = Data(tmp_path)
+    d.comments("v1", [
+        row("c1", "negative", [("camera", "negative"), ("photos", "positive")], likes=5),
+        row("c2", "positive", [("battery", "positive"), ("overall", "positive")]),
+        row("c3", "neutral", [("sunroof", "neutral")]),  # not in the topics file
+        row("c4", "negative", [("camera", "negative")], status="failed"),
+        row("c5", "negative", [], red_flag="defect", text="it broke"),
+    ])
+    d.video("v2", [("camera", "positive", "the camera is great"),
+                   ("photos", "positive", "the camera is great"),
+                   ("battery", "negative", "battery dies by noon")],
+            red_flags=[{"type": "safety", "evidence": "it got very hot"}])
+    d.video("v3", [("camera", "positive", "ignored")], status="failed")
+    return d
+
+
+def test_load_evidence_groups_sources_by_topic(data: Data) -> None:
+    evidence = load_evidence("Phone X", a_topic_map(), data.extractions)
+    camera = evidence.by_topic["camera"]
+    assert [(s.kind, s.item_id, s.sentiment) for s in camera] == [
+        ("comment", "c1", "negative"),  # camera and photos: one source, first feeling
+        ("video", "v2", "positive"),  # the same quote twice in one video: once
+    ]
+    assert camera[0].likes == 5
+    assert [s.item_id for s in evidence.by_topic["battery"]] == ["c2", "v2"]
+    assert set(evidence.by_topic) == {"camera", "battery"}  # no "other", no unknown names
+    assert [(f.kind, f.type, f.text) for f in evidence.red_flags] == [
+        ("comment", "defect", "it broke"), ("video", "safety", "it got very hot")]
+    assert evidence.skipped_files == 0
+
+
+def test_unreadable_files_are_skipped(data: Data) -> None:
+    (data.folder / "bad.json").write_text("{", encoding="utf-8")
+    assert load_evidence("Phone X", a_topic_map(), data.extractions).skipped_files == 1
+    assert load_evidence("Nobody", a_topic_map(), data.extractions).by_topic == {}
+
+
+def test_links_open_the_comment_or_the_video() -> None:
+    assert src("c9", video_id="v1").link() == "https://www.youtube.com/watch?v=v1&lc=c9"
+    assert src("v1", kind="video").link() == "https://www.youtube.com/watch?v=v1"
+
+
+def test_source_record_round_trip() -> None:
+    source = src("c1", likes=3)
+    assert Source.from_record(source.to_record()) == source
+    with pytest.raises(ValueError):
+        Source.from_record({**source.to_record(), "kind": "tweet"})
+
+
+# --- choosing what to send -------------------------------------------------------------
+
+
+def test_select_comments_keeps_all_when_few_most_liked_first() -> None:
+    chosen = select_comments([src("a", likes=1), src("b", likes=9), src("r", kind="video")])
+    assert [s.item_id for s in chosen] == ["b", "a"]
+
+
+def test_select_comments_balances_sentiments() -> None:
+    sources = ([src(f"n{i}", "negative", likes=100 - i) for i in range(10)]
+               + [src(f"p{i}", "positive", likes=500 - i) for i in range(100)]
+               + [src(f"u{i}", "neutral", likes=i) for i in range(40)])
+    chosen = select_comments(sources, cap=60, floor=10)
+    count = {s: sum(c.sentiment == s for c in chosen) for s in ("negative", "positive",
+                                                                "neutral")}
+    assert len(chosen) == 60
+    assert count["negative"] == 10  # all of the minority view
+    assert count["positive"] > count["neutral"] >= 10
+    assert chosen == sorted(chosen, key=lambda s: (-s.likes, s.item_id))
+    assert "u39" in {c.item_id for c in chosen}  # the most-liked neutral is kept
+    assert "u0" not in {c.item_id for c in chosen}
+
+
+def test_select_reviewer_quotes_spreads_over_videos() -> None:
+    sources = [src(f"q{i}", kind="video", video_id=v) for i, v in
+               enumerate(["b", "a", "a", "a", "b", "c"])]
+    chosen = select_reviewer_quotes(sources, cap=4)
+    assert [(s.video_id, s.item_id) for s in chosen] == [("a", "q1"), ("b", "q0"),
+                                                         ("c", "q5"), ("a", "q2")]
+
+
+def test_build_sample_numbers_sources_within_the_budget() -> None:
+    sources = [src("c1", likes=3, text="x" * 100), src("c2", likes=2, text="y" * 100),
+               src("c3", likes=1, text="z" * 100), src("v1", kind="video", text="w" * 50)]
+    sample = build_sample(sources, budget=260)
+    assert [(sid, s.item_id) for sid, s in sample] == [("C1", "c1"), ("C2", "c2"),
+                                                       ("R1", "v1")]
+    tiny = build_sample([src("c1", text="x" * 400)], budget=10)
+    assert [sid for sid, _ in tiny] == ["C1"]  # one comment is always sent
+    assert build_sample([]) == []
+
+
+def test_fingerprint_changes_with_what_is_sent() -> None:
+    sample = [("C1", src("c1"))]
+    assert fingerprint("camera", sample, "s1") == fingerprint("camera", sample, "s1")
+    assert fingerprint("camera", sample, "s1") != fingerprint("camera", sample, "s2")
+    assert fingerprint("camera", sample, "s1") != fingerprint("battery", sample, "s1")
+    changed = [("C1", src("c1", text="edited"))]
+    assert fingerprint("camera", sample, "s1") != fingerprint("camera", changed, "s1")
+
+
+# --- the form and the checks -------------------------------------------------------------
+
+
+def answer(**changes: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "summary": "Owners like the photos but the night shots disappoint.",
+        "dislikes": [{"text": "Night shots are blurry.", "sources": ["C1", "c2", "C1"]}],
+        "likes": [{"text": "Daylight photos are sharp.", "sources": ["R1"]}],
+        "requests": [],
+    }
+    return {**base, **changes}
+
+
+SAMPLE = [("C1", src("c1", likes=2)), ("C2", src("c2", likes=7)),
+          ("R1", src("v1", "positive", kind="video"))]
+
+
+def test_check_points_resolves_and_cleans_citations() -> None:
+    card = check_points(CardAnswer.model_validate(answer()), SAMPLE)
+    assert [s.item_id for s in card.dislikes[0].sources] == ["c1", "c2"]  # case, repeats
+    assert card.likes[0].sources[0].kind == "video"
+    assert card.notes == ()
+
+
+def test_check_points_drops_unknown_ids_and_empty_points() -> None:
+    reply = answer(dislikes=[{"text": "Real.", "sources": ["[C1]", "C99"]},
+                             {"text": "Made up.", "sources": ["C42"]}])
+    card = check_points(CardAnswer.model_validate(reply), SAMPLE)
+    assert [p.text for p in card.dislikes] == ["Real."]
+    assert card.notes == ("dislikes: unknown source IDs dropped: C99",
+                          "dislikes: unknown source IDs dropped: C42",
+                          "dislikes: a point with no real source was dropped")
+
+
+@pytest.mark.parametrize("text", ["Many owners complain.", "The majority dislike it.",
+                                  "A significant number of buyers wait.",
+                                  "Most owners say so.", "A few report heat."])
+def test_counting_words_are_sent_back(text: str) -> None:
+    with pytest.raises(ExtractionFormatError, match="do not guess how many"):
+        check_points(CardAnswer.model_validate(answer(summary=text)), SAMPLE)
+
+
+def test_superlatives_and_quoted_figures_are_fine() -> None:
+    reply = answer(summary="It has the most powerful engine; owners quote 12 km/l.")
+    assert check_points(CardAnswer.model_validate(reply), SAMPLE).summary.startswith("It")
+
+
+def test_form_trims_extra_points_and_rejects_bad_answers() -> None:
+    many = [{"text": f"p{i}", "sources": ["C1"]} for i in range(6)]
+    parsed = parse_json_form(CardAnswer, json.dumps(answer(likes=many)))
+    assert len(parsed.likes) == MAX_POINTS
+    with pytest.raises(ExtractionFormatError):
+        parse_json_form(CardAnswer, json.dumps(answer(summary="")))
+    with pytest.raises(ExtractionFormatError):
+        parse_json_form(CardAnswer, json.dumps(
+            answer(likes=[{"text": "no sources", "sources": []}])))
+
+
+def test_point_counts_and_quote_choice() -> None:
+    point = Point("Night shots are blurry.", (
+        src("c1", "positive", likes=50),  # wrong sentiment: last
+        src("c2", "negative", likes=1, text="x" * 300),  # too long to show whole
+        src("c3", "negative", likes=2),
+        src("v1", "negative", kind="video", video_id="v1"),
+        src("v1b", "negative", kind="video", video_id="v1"),
+    ))
+    assert (point.comments, point.reviewers) == (3, 1)
+    assert [s.item_id for s in point.quotes("negative")] == ["c3", "v1"]
+    assert [s.item_id for s in point.quotes(None, count=3)] == ["c1", "v1", "c3"]
+
+
+# --- saved cards --------------------------------------------------------------------------
+
+
+def a_card(topic: str = "camera", mark: str = "abc") -> Card:
+    checked = check_points(CardAnswer.model_validate(answer()), SAMPLE)
+    return Card(topic, checked, 2, 5, 1, "gemini:m", "s1", mark, NOW.isoformat())
+
+
+def test_card_round_trip_and_bad_files(tmp_path: Path) -> None:
+    card = a_card()
+    assert Card.from_record(card.to_record()) == card
+    path = tmp_path / CARDS_FILE
+    assert load_cards(path) == {}
+    path.write_text(json.dumps({"cards": [card.to_record()]}), encoding="utf-8")
+    assert load_cards(path) == {"camera": card}
+    path.write_text("{", encoding="utf-8")
+    assert load_cards(path) == {}
+
+
+def test_purge_old_reports(tmp_path: Path) -> None:
+    folder = tmp_path / SLUG
+    folder.mkdir()
+    old, new = folder / "2026-11-01.md", folder / "2026-12-30.md"
+    old.write_text("old", encoding="utf-8")
+    new.write_text("new", encoding="utf-8")
+    stamp = (NOW - timedelta(days=31)).timestamp()
+    os.utime(old, (stamp, stamp))
+    os.utime(new, (NOW.timestamp(), NOW.timestamp()))
+    assert purge_old_reports(folder, NOW) == 1
+    assert not old.exists() and new.exists()
+    assert purge_old_reports(tmp_path / "none", NOW) == 0
+
+
+# --- writing the report -------------------------------------------------------------------
+
+
+def test_escape_makes_one_safe_line() -> None:
+    assert escape("a *b*\n[link](x) <script> _c_ | #1") == (
+        "a \\*b\\* \\[link\\](x) \\<script\\> \\_c\\_ | #1")
+    assert escape("abcdef", limit=3) == "abc…"
+
+
+def score(aspect: str | None, source: str, pos: int, neu: int, neg: int,
+          language: str = "en") -> dict[str, Any]:
+    row_: dict[str, Any] = {"date": "2026-10-14"}
+    if aspect is not None:
+        row_["aspect"] = aspect
+    return row_ | {"language": language, "source": source, "group": "organic",
+                   "positive": pos, "neutral": neu, "negative": neg}
+
+
+def test_headline_is_built_from_the_counts() -> None:
+    record = {
+        "aspect_scores": [score("camera", "comment", 10, 5, 15), score("battery", "comment",
+                                                                        20, 5, 0),
+                          score("price", "comment", 1, 0, 1), score("other", "comment",
+                                                                     90, 0, 0)],
+        "overall_scores": [score(None, "comment", 10, 20, 10), score(None, "video", 3, 0, 1)],
+    }
+    lines = headline(Totals("Phone X", Path("t.json"), record))
+    assert lines == [
+        "- Most discussed: camera (30), battery (25), price (2)",
+        "- Most criticised (20+ opinions): camera 50% negative, battery 0% negative",
+        "- Most praised (20+ opinions): battery 80% positive, camera 33% positive",
+        "- Reviewers vs audience: 75% of 4 video reviews are positive, against 25% of 40 "
+        "comments",
+    ]
+
+
+# --- the builder ------------------------------------------------------------------------------
+
+
+class FakeLLM:
+    """Answers with the scripted replies in order (dicts as JSON, exceptions raised); with
+    no script left, cites the first source it was sent."""
+
+    def __init__(self, name: str, *script: dict[str, Any] | Exception) -> None:
+        self.name = name
+        self.script = list(script)
+        self.calls: list[list[Turn]] = []
+
+    @property
+    def provider(self) -> str:
+        return self.name
+
+    @property
+    def model(self) -> str:
+        return f"{self.name}-model"
+
+    @property
+    def min_interval_s(self) -> float:
+        return 0.0
+
+    def complete(self, system: str, turns: list[Turn], schema: dict[str, Any]) -> LLMReply:
+        self.calls.append(list(turns))
+        item = self.script.pop(0) if self.script else None
+        if isinstance(item, Exception):
+            raise item
+        if item is None:
+            first = turns[0].text.split("<sources>\n")[1].split(".")[0]
+            item = answer(dislikes=[{"text": "A real problem.", "sources": [first]}],
+                          likes=[], requests=[])
+        return LLMReply(json.dumps(item), self.name, self.model, 100, 50, 0.3)
+
+
+def builder(data: Data, *clients: FakeLLM, lines: list[str] | None = None) -> ReportBuilder:
+    writers = [(c.name, CardWriter(c, sleep=lambda s: None, jitter=lambda: 0.0))
+               for c in clients]
+    return ReportBuilder(writers, extractions_dir=data.extractions,
+                         topics_dir=data.root / "topics", totals_dir=data.root / "totals",
+                         reports_dir=data.root / "reports", clock=lambda: NOW,
+                         progress=(lines.append if lines is not None else lambda line: None))
+
+
+def test_report_writes_cards_and_markdown(data: Data) -> None:
+    data.topics()
+    llm = FakeLLM("gemini")
+    lines: list[str] = []
+
+    result = builder(data, llm, lines=lines).run("Phone X")
+
+    assert (result.cards_new, result.cards_reused, result.failed) == (
+        ["camera", "battery"], [], {})
+    assert lines == ["[1/2] camera: new card (gemini:gemini-model)",
+                     "[2/2] battery: new card (gemini:gemini-model)"]
+    sent = llm.calls[0][0].text
+    assert "Topic: camera" in sent and "C1. comment c1" in sent
+    assert "R1. the camera is great" in sent
+    report = result.path.read_text(encoding="utf-8")
+    assert result.path == data.root / "reports" / SLUG / "2026-12-30.md"
+    assert report.startswith("# Phone X: launch reception report")
+    assert "## Camera" in report and "## Battery" in report and "## Other" not in report
+    assert "**2 opinions** · 50% positive · 0% neutral · 50% negative" in report
+    assert "- A real problem. (1 comment)" in report
+    assert '"comment c1" ([comment](https://www.youtube.com/watch?v=v1&lc=c1))' in report
+    assert "*Based on 1 of 1 comments and 1 reviewer quotes." in report
+    assert "1 defect, 1 safety. Examples:" in report
+    assert report.index("- safety:") < report.index("- defect:")  # safety first
+    saved = json.loads((data.root / "reports" / SLUG / CARDS_FILE).read_text(
+        encoding="utf-8"))
+    assert [c["topic"] for c in saved["cards"]] == ["camera", "battery"]
+    assert saved["cards"][0]["prompt_version"] == SUMMARY_PROMPT_VERSION
+
+
+def test_unchanged_topics_are_not_sent_again(data: Data) -> None:
+    data.topics()
+    builder(data, FakeLLM("gemini")).run("Phone X")
+    data.comments("v4", [row("c9", "negative", [("battery", "negative")])])
+    llm = FakeLLM("gemini")
+    lines: list[str] = []
+    result = builder(data, llm, lines=lines).run("Phone X")
+    assert (result.cards_new, result.cards_reused) == (["battery"], ["camera"])
+    assert len(llm.calls) == 1
+    assert lines == ["[1/2] battery: new card (gemini:gemini-model)",
+                     "[2/2] camera: unchanged, saved card reused"]
+
+
+def test_a_failed_card_does_not_stop_the_report(data: Data) -> None:
+    data.topics()
+    llm = FakeLLM("gemini", LLMRequestError("gemini: refused"))
+    result = builder(data, llm).run("Phone X")
+    assert result.failed == {"camera": "gemini: refused"}
+    assert result.cards_new == ["battery"]
+    report = result.path.read_text(encoding="utf-8")
+    assert "*Summary not available this time: gemini: refused.*" in report
+
+
+def test_when_every_provider_is_out_the_rest_wait(data: Data) -> None:
+    data.topics()
+    llm = FakeLLM("gemini", ProviderExhaustedError("gemini: used up"))
+    result = builder(data, llm).run("Phone X")
+    assert result.stopped == "gemini: used up"
+    assert set(result.failed) == {"camera", "battery"}
+    assert len(llm.calls) == 1
+    assert result.path.is_file()
+
+
+def test_backup_and_notes(data: Data) -> None:
+    data.topics()
+    (data.folder / "bad.json").write_text("{", encoding="utf-8")
+    main = FakeLLM("gemini", ProviderExhaustedError("gemini: used up"))
+    backup = FakeLLM("groq", answer(dislikes=[{"text": "x", "sources": ["C1", "C77"]}]))
+    result = builder(data, main, backup).run("Phone X")
+    assert result.cards_new == ["camera", "battery"]
+    assert "camera: dislikes: unknown source IDs dropped: C77" in result.notes
+    assert any("unreadable files were skipped" in n for n in result.notes)
+    assert any("not in the topics file yet" in n for n in result.notes)  # from totals
+
+
+def test_report_errors(data: Data, tmp_path: Path) -> None:
+    with pytest.raises(NoTopicsFileError):
+        builder(data, FakeLLM("gemini")).run("Phone X")
+    with pytest.raises(NothingToCountError):
+        builder(Data(tmp_path / "empty"), FakeLLM("gemini")).run("Phone X")
+
+
+def test_default_builder_uses_only_providers_with_keys() -> None:
+    assert [c.provider for c in REPORT_PROVIDERS] == ["gemini", "groq"]
+    built = default_report_builder(Settings(groq_api_key="test-key"), lambda line: None)
+    assert [name for name, _ in built._failover._workers] == ["groq"]

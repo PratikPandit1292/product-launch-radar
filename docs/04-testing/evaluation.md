@@ -318,6 +318,36 @@ get a note that comments it labels are lower quality.
 - Groq varies more between runs (85% against 78% on the fresh comments), but on the fresh
   set it found more of the negatives.
 
+## Topic cards: summary check (2026-12-30)
+
+**What:** the first report (`launch-radar report`, FR-23) on Mahindra XUV 3XO: 2,420
+labelled comments and 30 analysed reviews, 10 standard topics, one card each (prompt s1,
+Gemini Flash-Lite, thinking low).
+
+**Run:** 10 cards in about 2 minutes, 16 calls. 6 cards were sent back once because the
+summary guessed how many people said something ("many", "a few"); all came back clean on
+the second try.
+
+**Faithfulness check (by hand):** 2 points from each card (20 points), each read against
+every comment and review quote it cites.
+
+| Check | Result |
+|---|---|
+| Points supported by their cited sources | 20 of 20 |
+| Citations that really say the point | 80 of 82 (98%) |
+| Points placed under a neighbouring topic | 2 (mileage complaints in the performance and engine cards, because those comments name both topics) |
+
+The 2 wrong citations were a comment about another car's mileage, and a positive remark
+under a complaint. Neither is shown as a quote: under a complaint, code shows quotes whose
+own label is negative first. Before that rule, the first quote under "low city mileage" was
+the other car's comment, cut off before its relevant part; quotes are now also preferred
+short enough to show whole.
+
+**Limits:** one card's points still used "frequently", which the counting-word check does
+not catch; the check is kept narrow, so a superlative such as "the most powerful engine"
+is not sent back. Each card reads at most 120 comments (most-liked, balanced by sentiment)
+within a character budget, and says so.
+
 ## Next steps
 
 1. ~~Blind re-check of the answer key~~: done (above).
@@ -326,4 +356,5 @@ get a note that comments it labels are lower quality.
    confirmed.
 4. ~~Backup for comments~~: done (step 5). Groq with reasoning low labels 50-comment batches,
    at 81.5% overall and 83.5% Hindi on the fresh comments.
-5. **Video scoring**, once the 10 videos are labelled.
+5. ~~Topic cards~~: done (above).
+6. **Video scoring**, once the 10 videos are labelled.

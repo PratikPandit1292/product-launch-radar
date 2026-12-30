@@ -225,3 +225,38 @@ def test_topic_update_prompt_shows_existing_topics_and_forbids_new_ones() -> Non
     assert "- (none yet)" in prompts.build_topic_update_prompt([("a", 1)], [], product="P")
     with pytest.raises(ValueError):
         prompts.build_topic_update_prompt([], [], product="P")
+
+
+# --- topic cards (FR-23) ---------------------------------------------------------------
+
+# Fingerprint of s1's text when it was published (M3). Never edit it: add s2 instead.
+S1_SHA256 = "1437929885bad6146e54b4e692ae06a946a3598c481125b8ee55caddf8d79940"
+
+
+def test_s1_text_never_changes() -> None:
+    digest = hashlib.sha256(prompts._SUMMARY_SYSTEM_S1.encode("utf-8")).hexdigest()
+    assert digest == S1_SHA256
+    assert prompts.SUMMARY_PROMPT_VERSION == "s1"
+
+
+def test_summary_system_prompt_holds_schema_and_rules() -> None:
+    schema = {"type": "object", "title": "CardAnswer"}
+    text = prompts.build_summary_system_prompt(schema)
+    assert text.endswith(json.dumps(schema, separators=(",", ":")))
+    assert "Never write a point that no source says" in text
+    assert "Never count people" in text
+    with pytest.raises(ValueError, match="unknown summary prompt version"):
+        prompts.build_summary_system_prompt(schema, "s0")
+
+
+def test_summary_user_prompt_numbers_and_cuts_sources() -> None:
+    text = prompts.build_summary_user_prompt(
+        [("C1", "bad  mileage\nin city"), ("R1", "x" * 400)], product="XUV", topic="mileage"
+    )
+    lines = text.splitlines()
+    assert lines[:5] == ["Product: XUV", "Topic: mileage", "There are 2 sources. Sources:",
+                         "<sources>", "C1. bad mileage in city"]
+    assert lines[5] == "R1. " + "x" * prompts.MAX_SOURCE_CHARS + " [...]"
+    assert lines[6] == "</sources>"
+    with pytest.raises(ValueError):
+        prompts.build_summary_user_prompt([], product="XUV", topic="mileage")

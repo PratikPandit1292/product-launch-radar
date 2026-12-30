@@ -11,6 +11,7 @@ from launch_radar.totals import (
     UNMAPPED,
     Item,
     NothingToCountError,
+    RunFileInfo,
     Split,
     build_totals,
     count_rows,
@@ -262,3 +263,9 @@ def test_build_totals_notes_and_errors(data: Data, tmp_path: Path) -> None:
     empty = Data(tmp_path / "empty")
     with pytest.raises(NothingToCountError):
         empty.build()
+
+
+def test_a_file_without_a_run_file_path_reads_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    info = RunFileInfo().get("", "v1")
+    assert (info.day, info.group) == (None, "unknown")
+    assert caplog.records == []
