@@ -167,3 +167,61 @@ def test_comment_user_prompt_numbers_and_cuts() -> None:
     )
     with pytest.raises(ValueError):
         prompts.build_comment_user_prompt([])
+
+
+# --- topic merging (FR-15) -----------------------------------------------------------
+
+# Fingerprint of t1's text when it was published (M3). Never edit it: add t2 instead.
+T1_SHA256 = "440465995f9d037ec649a42275b416a80b27fb1b57ba76a120fa64b4f0683f5a"
+
+
+def test_t1_text_never_changes() -> None:
+    digest = hashlib.sha256(prompts._TOPIC_SYSTEM_T1.encode("utf-8")).hexdigest()
+    assert digest == T1_SHA256
+    assert prompts.TOPIC_PROMPT_VERSION == "t1"
+
+
+def test_topic_system_prompt_holds_schema_and_rules() -> None:
+    schema = {"type": "object", "title": "TopicGrouping"}
+    text = prompts.build_topic_system_prompt(schema)
+    assert text.endswith(json.dumps(schema, separators=(",", ":")))
+    assert '"other"' in text
+    assert "never add a name that is not in the list" in text
+    with pytest.raises(ValueError, match="unknown topic prompt version"):
+        prompts.build_topic_system_prompt(schema, "t0")
+
+
+def test_topic_user_prompt_lists_names_with_counts() -> None:
+    text = prompts.build_topic_user_prompt(
+        [("mileage", 7), ("fuel efficiency", 3)], product="XUV", min_topics=6, max_topics=10
+    )
+    assert text.splitlines() == [
+        "Product: XUV",
+        "Make between 6 and 10 standard topics.",
+        "There are 2 topic names (times used in brackets):",
+        "<names>",
+        "- mileage (7)",
+        "- fuel efficiency (3)",
+        "</names>",
+    ]
+    one = prompts.build_topic_user_prompt([("x", 1)], product="P", min_topics=1, max_topics=1)
+    assert "Make exactly 1 standard topics." in one
+    with pytest.raises(ValueError):
+        prompts.build_topic_user_prompt([], product="P", min_topics=1, max_topics=1)
+    with pytest.raises(ValueError):
+        prompts.build_topic_user_prompt([("x", 1)], product="P", min_topics=3, max_topics=2)
+
+
+def test_topic_update_prompt_shows_existing_topics_and_forbids_new_ones() -> None:
+    members = [f"m{i}" for i in range(12)]
+    text = prompts.build_topic_update_prompt(
+        [("kmpl", 2)], [("mileage", members), ("price", [])], product="XUV"
+    )
+    assert "- mileage (includes: m0, m1, m2, m3, m4, m5, m6, m7)" in text
+    assert "m8" not in text
+    assert "- price\n" in text
+    assert "Do not make new topics" in text
+    assert text.endswith("<names>\n- kmpl (2)\n</names>")
+    assert "- (none yet)" in prompts.build_topic_update_prompt([("a", 1)], [], product="P")
+    with pytest.raises(ValueError):
+        prompts.build_topic_update_prompt([], [], product="P")

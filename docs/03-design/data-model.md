@@ -10,12 +10,14 @@
 | **Transcript** | video_id, language, caption_type (`manual`/`auto`), text |
 | **Comment** | comment_id, video_id, text, like_count, published_at, language (no author fields, D5) |
 | **Extraction** | id, source_type (`video`/`comment`), source_id, aspects (JSON), overall_sentiment, claims (JSON), red_flags (JSON), model, prompt_version, created_at |
+| **AspectMap** | product_id, aspect (standard name, or `other`), member (free-form name), model, prompt_version, created_at, updated_at (ADR-0006; a JSON file per product until M4) |
 | **AspectScore** | product_id, date, aspect, language, group (`all`/`sponsored`/`organic`), positive, neutral, negative |
 | **Alert** | id, product_id, run_id, type, severity, message, evidence_refs, sent_at |
 | **Report** | id, product_id, kind (`weekly`/`final`), period, content, sent_at |
 
 ## 5.2 Relationships
-- One Product has many Runs, Videos, AspectScores, Alerts, Reports.
+- One Product has many Runs, Videos, AspectMap rows, AspectScores, Alerts, Reports.
+- An AspectMap row maps one free-form aspect name (from Extractions) to one standard aspect.
 - One Video has one Transcript (or none) and many Comments.
 - One Video or Comment has zero or more Extractions (one per model version).
 - An Alert points to the Run that produced it and the items that triggered it.
@@ -23,6 +25,7 @@
 ## 5.3 Uniqueness
 - `video_id` is unique per product.
 - `comment_id` is unique per video.
+- One AspectMap row per (product, member): each free-form name belongs to exactly one standard aspect.
 - One AspectScore per (product, date, aspect, language, group).
 - One weekly Report per (product, week number).
 

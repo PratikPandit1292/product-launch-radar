@@ -2,6 +2,7 @@ import io
 import json
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -13,7 +14,9 @@ from launch_radar.collector import RunResult, RunSummary
 from launch_radar.comments import CommentSummary, RunComments
 from launch_radar.config import Settings
 from launch_radar.extract import ExtractSummary, RunVideos
+from launch_radar.llm import AllProvidersDownError
 from launch_radar.quota import QuotaExceededError
+from launch_radar.topics import NoTopicNamesError, TopicMap, TopicResult
 
 SECRET = "AIzaSECRET-TEST-KEY-0000000000000000000"
 
@@ -490,3 +493,106 @@ def test_comments_progress_goes_to_stdout(tmp_path: Path) -> None:
     )
     assert code == EXIT_OK
     assert out.getvalue().startswith("[1/1] v1: ok\n")
+
+
+# --- topics ----------------------------------------------------------------------------
+
+
+class FakeTopicMerger:
+    def __init__(self, error: BaseException | None = None, model: str = "gemini:m") -> None:
+        self.error = error
+        self.model = model
+        self.calls: list[tuple[str, bool]] = []
+
+    def run(self, product: str, *, fresh: bool = False) -> TopicResult:
+        self.calls.append((product, fresh))
+        if self.error is not None:
+            raise self.error
+        topic_map = TopicMap(
+            product=product,
+            topics={"mileage": ["mileage", "fuel efficiency", "old name"], "design": ["looks"]},
+            other=["car"],
+            model=self.model,
+            prompt_version="t1",
+            created_at="2026-12-30T09:00:00+00:00",
+            updated_at="2026-12-30T09:00:00+00:00",
+        )
+        counts = Counter({"mileage": 7, "fuel efficiency": 3, "looks": 12, "car": 2})
+        notes = ["forgotten by the LLM, put in 'other': 'car'"]
+        return TopicResult(
+            product, Path("data/topics/phone-x.json"), topic_map, counts, 4, self.model, notes
+        )
+
+
+def run_topics_cli(
+    argv: list[str], merger: FakeTopicMerger, settings: Settings | None = None
+) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        argv,
+        load_settings=lambda: settings or Settings(gemini_api_key=SECRET),
+        out=out,
+        err=err,
+        make_topic_merger=lambda s: merger,
+    )
+    output, errors = out.getvalue(), err.getvalue()
+    assert SECRET not in output + errors
+    return code, output, errors
+
+
+def test_topics_prints_the_grouping() -> None:
+    merger = FakeTopicMerger()
+    code, out, err = run_topics_cli(["topics", " Phone  X ", "--fresh"], merger)
+    assert (code, err) == (EXIT_OK, "")
+    assert merger.calls == [("Phone X", True)]
+    lines = out.splitlines()
+    assert lines[0] == "Topics file : " + str(Path("data/topics/phone-x.json"))
+    assert lines[1] == "Names       : 4 different (24 uses), 4 new, grouped by gemini:m"
+    assert lines[2] == "Topics      : 2 standard topics, plus 'other'"
+    assert lines[3:6] == [
+        "  design     12  looks 12",
+        "  mileage    10  mileage 7, fuel efficiency 3",  # unused "old name" not shown
+        "  other       2  car 2",
+    ]
+    assert lines[6] == "Note        : forgotten by the LLM, put in 'other': 'car'"
+
+
+def test_topics_without_new_names_says_nothing_was_sent() -> None:
+    code, out, _ = run_topics_cli(["topics", "Phone X"], FakeTopicMerger(model=""))
+    assert code == EXIT_OK
+    assert "nothing new, so nothing was sent to the LLM" in out
+
+
+def test_topics_usage_errors() -> None:
+    merger = FakeTopicMerger()
+    code, _, err = run_topics_cli(["topics", "Phone X"], merger, Settings())
+    assert code == EXIT_USAGE
+    assert "no LLM key" in err
+    assert merger.calls == []
+    code, _, err = run_topics_cli(
+        ["topics", "Phone X"], FakeTopicMerger(error=NoTopicNamesError("none"))
+    )
+    assert code == EXIT_USAGE
+    assert 'launch-radar extract "Phone X"' in err
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (AllProvidersDownError("gemini: used up"), "could not group the topics: gemini: used up"),
+        (ValueError("the topics file x is broken"), "Error: the topics file x is broken"),
+        (KeyboardInterrupt(), "saved topics file was not changed"),
+    ],
+)
+def test_topics_failures_exit_1(error: BaseException, message: str) -> None:
+    code, _, err = run_topics_cli(["topics", "Phone X"], FakeTopicMerger(error=error))
+    assert code == EXIT_FAILED
+    assert message in err
+
+
+def test_topics_warns_when_only_the_backup_key_is_set() -> None:
+    code, _, err = run_topics_cli(
+        ["topics", "Phone X"], FakeTopicMerger(), Settings(groq_api_key=SECRET)
+    )
+    assert code == EXIT_OK
+    assert "only the backup (Groq) is used" in err
