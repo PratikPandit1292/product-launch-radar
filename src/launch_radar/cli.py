@@ -4,16 +4,17 @@
     launch-radar extract "iPhone 17" --limit 3
     launch-radar comments "iPhone 17" --limit 3
     launch-radar topics "iPhone 17"
+    launch-radar totals "iPhone 17"
 
 Exit codes (the scheduler at M4 relies on them):
     0  the run finished (collect: the run file was written; extract and comments: every
        chosen video was handled, even if some pieces or batches failed: they are listed;
-       topics: the mapping was saved, or was already up to date)
+       topics: the mapping was saved, or was already up to date; totals: the file was saved)
     1  the run failed: not enough quota, YouTube refused the request, no connection, an
        unreadable run file, or (extract, comments) every LLM provider ran out before the end,
-       or (topics) a broken topics file or no LLM answer could be used
+       or (topics, totals) a broken topics file, or (topics) no LLM answer could be used
     2  the command was used wrongly: no API key, an empty product name, (extract,
-       comments) no run file for the product yet, or (topics) nothing labelled yet
+       comments) no run file for the product yet, or (topics, totals) nothing labelled yet
 Error messages are one line and never contain the API key.
 """
 
@@ -53,6 +54,15 @@ from launch_radar.topics import (
     NoTopicNamesError,
     TopicResult,
     default_topic_merger,
+)
+from launch_radar.totals import (
+    FEW,
+    NothingToCountError,
+    Split,
+    Totals,
+    build_totals,
+    iso_week,
+    split,
 )
 from launch_radar.transcripts import YouTubeTranscriptProvider
 from launch_radar.youtube import YouTubeClient, error_reason
@@ -164,6 +174,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="group every name from scratch instead of keeping the saved topics",
     )
+    totals = commands.add_parser(
+        "totals",
+        help="count opinions per topic, source, language, sponsorship and day (no LLM)",
+    )
+    totals.add_argument("product", help='product name, e.g. "iPhone 17"')
     return parser
 
 
@@ -244,6 +259,7 @@ def main(
         [Settings, Callable[[str], None]], CommentRunning
     ] = default_comment_runner,
     make_topic_merger: Callable[[Settings], TopicMerging] = default_topic_merger,
+    count_totals: Callable[[str], Totals] = build_totals,
 ) -> int:
     out = out or sys.stdout
     err = err or sys.stderr
@@ -261,6 +277,8 @@ def main(
         return run_comments(args, product, settings, make_comment_runner, runs_dir, out, err)
     if args.command == "topics":
         return run_topics(args, product, settings, make_topic_merger, out, err)
+    if args.command == "totals":
+        return run_totals(product, count_totals, out, err)
     if not settings.youtube_api_key:
         print("Error: YOUTUBE_API_KEY is not set. Add it to .env (see .env.example)", file=err)
         return EXIT_USAGE
@@ -483,4 +501,100 @@ def run_topics(
         print("Stopped. The saved topics file was not changed.", file=err)
         return EXIT_FAILED
     print_topic_result(result, out)
+    return EXIT_OK
+
+
+WEEKS_SHOWN = 8
+
+
+def _pct(part: Split, sentiment: str = "negative") -> str:
+    return "-" if part.total == 0 else f"{part.share(sentiment):.0%} ({part.total})"
+
+
+def _three(part: Split) -> str:
+    return (
+        f"{part.share('positive'):.0%} positive, {part.share('neutral'):.0%} neutral, "
+        f"{part.share('negative'):.0%} negative ({part.total})"
+    )
+
+
+def print_totals(t: Totals, out: TextIO) -> None:
+    based, rows, overall = t.record["based_on"], t.aspect_rows, t.overall_rows
+    print(f"Totals file : {t.path}", file=out)
+    print(
+        f"Based on    : {based['comments']} comments under {based['videos_with_comments']} "
+        f"videos, {based['videos']} video reviews",
+        file=out,
+    )
+    audience, reviewers = split(overall, source="comment"), split(overall, source="video")
+    print(f"Audience    : {_three(audience)}", file=out)
+    print(
+        f"Reviewers   : {reviewers.positive} positive, {reviewers.neutral} neutral, "
+        f"{reviewers.negative} negative",
+        file=out,
+    )
+    if based["sponsored_videos"]:
+        print(
+            f"Sponsored   : {based['sponsored_videos']} videos; negative share: sponsored "
+            f"{_pct(split(overall, group='sponsored'))}, organic "
+            f"{_pct(split(overall, group='organic'))}",
+            file=out,
+        )
+    else:
+        print(
+            "Sponsored   : none found by the sponsorship rules (FR-11), so all is organic",
+            file=out,
+        )
+    topics = t.topics()
+    width = max([len("topic"), *(len(name) for name in topics)])
+    print(
+        f"  {'topic':<{width}}  opinions   pos   neu   neg  audience  reviewers"
+        "  English neg  Hindi neg",
+        file=out,
+    )
+    for name in topics:
+        part = split(rows, aspect=name)
+        line = (
+            f"  {name:<{width}}  {part.total:>8}  {part.share('positive'):>4.0%}  "
+            f"{part.share('neutral'):>4.0%}  {part.share('negative'):>4.0%}  "
+            f"{split(rows, aspect=name, source='comment').total:>8}  "
+            f"{split(rows, aspect=name, source='video').total:>9}  "
+            f"{_pct(split(rows, aspect=name, language='en')):>11}  "
+            f"{_pct(split(rows, aspect=name, language='hindi')):>9}"
+        )
+        print(line + ("  few" if part.few else ""), file=out)
+    flags = t.record["red_flags"]
+    listed = ", ".join(
+        f"{f['count']} {f['type']} ({'audience' if f['source'] == 'comment' else 'reviewers'})"
+        for f in flags
+    )
+    print(f"Red flags   : {listed or 'none'}", file=out)
+    weeks = sorted({w for row in overall if (w := iso_week(row["date"])) is not None})
+    shown = [
+        f"{week} {_pct(split(overall, source='comment', date=lambda d, w=week: iso_week(d) == w))}"
+        for week in weeks[-WEEKS_SHOWN:]
+    ]
+    if shown:
+        print("By week     : audience, negative share: " + " | ".join(shown), file=out)
+    print(f"Note        : 'few' means under {FEW} opinions, too few to trust", file=out)
+    for note in t.notes:
+        print(f"Note        : {note}", file=out)
+
+
+def run_totals(
+    product: str, count_totals: Callable[[str], Totals], out: TextIO, err: TextIO
+) -> int:
+    try:
+        totals = count_totals(product)
+    except NothingToCountError:
+        print(
+            f"Error: nothing analysed or labelled for {product!r} yet. Run: "
+            f'launch-radar comments "{product}" and/or launch-radar extract "{product}"',
+            file=err,
+        )
+        return EXIT_USAGE
+    except ValueError as exc:
+        print(f"Error: {exc}", file=err)
+        return EXIT_FAILED
+    print_totals(totals, out)
     return EXIT_OK
