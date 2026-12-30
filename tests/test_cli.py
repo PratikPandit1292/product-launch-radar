@@ -17,6 +17,7 @@ from launch_radar.extract import ExtractSummary, RunVideos
 from launch_radar.llm import AllProvidersDownError
 from launch_radar.quota import QuotaExceededError
 from launch_radar.topics import NoTopicNamesError, TopicMap, TopicResult
+from launch_radar.totals import NothingToCountError, Totals
 
 SECRET = "AIzaSECRET-TEST-KEY-0000000000000000000"
 
@@ -596,3 +597,94 @@ def test_topics_warns_when_only_the_backup_key_is_set() -> None:
     )
     assert code == EXIT_OK
     assert "only the backup (Groq) is used" in err
+
+
+# --- totals ----------------------------------------------------------------------------
+
+
+def score(aspect: str | None, source: str, language: str, pos: int, neu: int, neg: int,
+          *, day: str | None = "2026-10-14", group: str = "organic") -> dict[str, object]:
+    row: dict[str, object] = {"date": day}
+    if aspect is not None:
+        row["aspect"] = aspect
+    return row | {"language": language, "source": source, "group": group,
+                  "positive": pos, "neutral": neu, "negative": neg}
+
+
+def a_totals(sponsored: int = 0, flags: bool = True) -> Totals:
+    record = {
+        "based_on": {"videos": 2, "comments": 40, "videos_with_comments": 3,
+                     "sponsored_videos": sponsored, "no_date": 0, "files_skipped": 0},
+        "aspect_scores": [
+            score("mileage", "comment", "en", 2, 2, 10),
+            score("mileage", "comment", "hinglish", 1, 0, 9),
+            score("mileage", "video", "en", 0, 0, 1),
+            score("design", "comment", "en", 3, 0, 0),
+            score("other", "comment", "en", 0, 1, 0),
+        ],
+        "overall_scores": [
+            score(None, "comment", "en", 10, 10, 5, day="2026-10-05"),
+            score(None, "comment", "hi", 5, 5, 5, day="2026-10-14", group="sponsored"),
+            score(None, "video", "en", 1, 0, 1, day=None),
+        ],
+        "red_flags": [{"source": "comment", "type": "defect", "count": 2}] if flags else [],
+    }
+    return Totals("Phone X", Path("data/totals/phone-x.json"), record, ["a note"])
+
+
+def run_totals_cli(count: Callable[[str], Totals]) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    code = main(["totals", "Phone X"], load_settings=Settings, out=out, err=err,
+                count_totals=count)
+    return code, out.getvalue(), err.getvalue()
+
+
+def test_totals_prints_the_table() -> None:
+    asked: list[str] = []
+
+    def count(product: str) -> Totals:
+        asked.append(product)
+        return a_totals()
+
+    code, out, err = run_totals_cli(count)
+    assert (code, err, asked) == (EXIT_OK, "", ["Phone X"])  # no LLM key needed
+    lines = out.splitlines()
+    assert lines[1] == "Based on    : 40 comments under 3 videos, 2 video reviews"
+    assert lines[2] == "Audience    : 38% positive, 38% neutral, 25% negative (40)"
+    assert lines[3] == "Reviewers   : 1 positive, 0 neutral, 1 negative"
+    assert "Sponsored   : none found by the sponsorship rules (FR-11)" in lines[4]
+    assert lines[5].split() == ["topic", "opinions", "pos", "neu", "neg", "audience",
+                                "reviewers", "English", "neg", "Hindi", "neg"]
+    assert lines[6].split() == ["mileage", "25", "12%", "8%", "80%", "24", "1",
+                                "73%", "(15)", "90%", "(10)"]
+    assert lines[7].split() == ["design", "3", "100%", "0%", "0%", "3", "0", "0%", "(3)",
+                                "-", "few"]
+    assert lines[8].split()[0] == "other"
+    assert lines[9] == "Red flags   : 2 defect (audience)"
+    assert lines[10] == ("By week     : audience, negative share: 2026-W41 20% (25) | "
+                         "2026-W42 33% (15)")
+    assert lines[-1] == "Note        : a note"
+
+
+def test_totals_shows_sponsored_split_when_found() -> None:
+    code, out, _ = run_totals_cli(lambda p: a_totals(sponsored=1, flags=False))
+    assert code == EXIT_OK
+    assert ("Sponsored   : 1 videos; negative share: sponsored 33% (15), "
+            "organic 22% (27)") in out
+    assert "Red flags   : none" in out
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "message"),
+    [
+        (NothingToCountError("none"), EXIT_USAGE, 'launch-radar comments "Phone X"'),
+        (ValueError("the topics file x is broken"), EXIT_FAILED, "topics file x is broken"),
+    ],
+)
+def test_totals_errors(error: Exception, code: int, message: str) -> None:
+    def count(product: str) -> Totals:
+        raise error
+
+    got, _, err = run_totals_cli(count)
+    assert got == code
+    assert message in err
