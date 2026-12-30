@@ -1,0 +1,79 @@
+# Changelog
+
+All notable changes to Product Launch Radar. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow the milestones:
+M1 = 0.1.0, M2 = 0.2.0, M3 = 0.3.0, and v1.0.0 at M6 (`docs/05-project/roadmap.md`).
+Every pull request adds one line under **[Unreleased]**.
+
+## [Unreleased]
+
+## [0.3.0] - 2026-12-30: M3, aggregation and evaluation
+
+Summary and numbers: `docs/05-project/m3-summary.md`.
+
+### Added
+- Comment preparation: language (en / hi / Hinglish), near-duplicate removal (TF-IDF) and
+  sponsorship hints from the title and description (FR-09, FR-10, FR-11) (#21).
+- Answer key: 100 hand-labelled comments in sheets checked by `goldset save`, stored as IDs
+  and labels only (D2) (#22, #23); a blind re-check of all labels (#26, #27); 60 fresh
+  comments for a fair final check (#29).
+- `launch-radar comments`: comment sentiment and topics in batches of up to 50, with the
+  same main/backup failover as transcripts (FR-14) (#24).
+- `python -m launch_radar.evaluate`: comment accuracy with a 95% range, macro F1 and a
+  confusion table, overall, per language and per product (NFR-10) (#25); `--prompt` to
+  compare prompt versions, and comment prompt c2 (#28).
+- `launch-radar topics`: merges free-form topic names into 6 to 10 standard topics per
+  product, reused on later runs (FR-15, ADR-0006 accepted) (#31).
+- `launch-radar totals`: counts opinions per topic, source (reviewers / audience),
+  language, sponsorship and day, with no LLM call (FR-16) (#32).
+- `launch-radar report`: one topic card per standard topic with a short "why" summary,
+  likes, dislikes and requests, every point linked to the comments and videos it cites;
+  numbers and quotes come from code, never from the LLM (FR-22, FR-23) (#33).
+- `python -m launch_radar.videoscore`: scores video extractions against 223 hand-checked
+  features of 10 videos (#34).
+- Report section "Paid vs organic reviews": reviewers' verdicts and audience comments per
+  sponsorship group (US-04) (#35).
+
+### Changed
+- The Groq backup uses reasoning "low" for comments, so 50-comment batches fit its
+  8,000 tokens a minute (#30).
+- The video answer key is feature-level (every judged feature with a topic and a
+  sentiment) instead of "overall plus top 3 topics" (#34).
+- Comment prompt c1 stays the default after the final check (83.5% overall, 85% Hindi);
+  ADR-0004 confirmed (#28, #29).
+
+## [0.2.0] - 2026-12-24: M2, LLM extraction
+
+### Added
+- Extraction form (Pydantic) and an evidence fact-checker that drops quotes not found in
+  the source text (FR-13) (#14).
+- Text cleaning and chunking before the LLM (FR-08, FR-12) (#15).
+- LLM client with backoff, rate-limit handling and a Groq adapter (#16); a Gemini adapter
+  on the Interactions API (#17).
+- Transcript prompt v2 and `python -m launch_radar.compare` to compare models and prompts on
+  the same pieces (#18); the choice recorded in ADR-0004: Gemini Flash-Lite main, Groq
+  backup (#19).
+- `launch-radar extract`: per-video aspects, sentiment, claims and red flags with main/backup
+  failover, idempotent per prompt version (#20).
+
+## [0.1.0] - 2026-12-14: M1, collector
+
+### Added
+- YouTube search with a quota counter (#1), query variants with duplicate removal (FR-02)
+  (#5), video details in batches of 50 (FR-03) (#4), top comments per video (FR-04) (#6).
+- English and Hindi transcripts behind a `TranscriptProvider` interface (FR-05, ADR-0001) (#7).
+- JSON file cache with a 30-day purge (ADR-0003, NFR-07) (#10).
+- The collector pipeline and run file per product (#11), and the `launch-radar collect`
+  command (#13).
+- Settings from `.env` via python-dotenv (#8); project rules in CLAUDE.md (#2); ADR-0007
+  (multi-tenancy, v2) proposed (#9).
+
+### Fixed
+- Quota split into a search-call counter and a units counter (NFR-03) (#3).
+- The API key is sent in a header, so it never appears in URLs or error messages (#12).
+
+## M0 - 2026-12-04: scaffold
+
+### Added
+- Project scaffold with ruff, mypy (strict) and pytest; CI on every push; settings and
+  logging skeleton; pre-commit hooks; PR and issue templates; the `docs/` folder.

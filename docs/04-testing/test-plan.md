@@ -21,7 +21,7 @@ No captions, transcripts blocked, comments disabled, invalid API key, quota exce
 - Choosing between models or prompt versions: `python -m launch_radar.compare` (results and rules in `llm-comparison.md`). The comment test planned for ADR-0004 runs here, on the labelled comments.
 
 ## 7.5 Definition of Done (a change is merged only if)
-- Linked to a requirement ID and an issue
+- Linked to a requirement ID, user story or milestone (in the PR description; GitHub issues are not used in this solo project)
 - Tests added and passing in CI, coverage target met
 - `ruff` and `mypy` clean
 - No secrets in the diff

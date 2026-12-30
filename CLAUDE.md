@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Product Launch Radar tracks how a product launch is received on YouTube. For each product it collects videos, transcripts and comments over a 28-day window. It then uses an LLM to extract aspects and sentiment, aggregates the results, and sends weekly reports and spike alerts. It is a solo learning and portfolio project, built in milestones M0 to M6 (`docs/05-project/roadmap.md`). M0 (scaffold), M1 (Collector, `launch-radar collect`) and M2 (LLM extraction, `launch-radar extract`) are done. M3 is in progress: comment preparation, the hand-labelled answer key (`eval/labels/`) and comment labelling (`launch-radar comments`) the comment accuracy report (`launch_radar.evaluate`) and the blind label re-check (`launch_radar.recheck`) and the fresh final check (`launch_radar.freshset`, NFR-10 met) and topic merging (`launch-radar topics`, ADR-0006) and totals (`launch-radar totals`, FR-16) and the first report with topic cards (`launch-radar report`, FR-22/23) and video scoring against the feature-level answer key (`launch_radar.videoscore`, baseline) exist; closing M3 (changelog, summary) is next.
+Product Launch Radar tracks how a product launch is received on YouTube. For each product it collects videos, transcripts and comments over a 28-day window. It then uses an LLM to extract aspects and sentiment, aggregates the results, and sends weekly reports and spike alerts. It is a solo learning and portfolio project, built in milestones M0 to M6 (`docs/05-project/roadmap.md`). M0 (scaffold), M1 (Collector, `launch-radar collect`), M2 (LLM extraction, `launch-radar extract`) and M3 (closed 2026-12-30, v0.3.0, `docs/05-project/m3-summary.md`) are done; M4 is next, including the items carried from M3 (roadmap M4 row). M3 built: comment preparation, the hand-labelled answer key (`eval/labels/`) and comment labelling (`launch-radar comments`) the comment accuracy report (`launch_radar.evaluate`) and the blind label re-check (`launch_radar.recheck`) and the fresh final check (`launch_radar.freshset`, NFR-10 met) and topic merging (`launch-radar topics`, ADR-0006) and totals (`launch-radar totals`, FR-16) and the first report with topic cards (`launch-radar report`, FR-22/23) and video scoring against the feature-level answer key (`launch_radar.videoscore`, baseline) and the paid vs organic report section (US-04).
 
 ## Commands
 
@@ -82,7 +82,7 @@ Constraints that apply across the codebase:
 ## Docs and process
 
 - `docs/` holds the requirements (FR-/NFR- IDs), user stories (US-01 to US-09), ADRs and the risk register. Items marked `[DRAFT]` or `[VERIFY]` are not settled yet.
-- The PR template asks for the milestone or user story each change belongs to. The Definition of Done (`docs/04-testing/test-plan.md` §7.5) requires a requirement ID, updated docs or an ADR when the design changes, and a changelog entry.
+- The PR template asks for the milestone or user story each change belongs to. The Definition of Done (`docs/04-testing/test-plan.md` §7.5) requires a requirement ID, user story or milestone, updated docs or an ADR when the design changes, and a changelog entry: add one line under `[Unreleased]` in `CHANGELOG.md` in every PR. Versions follow milestones (M3 = 0.3.0, v1.0.0 at M6).
 - Branch names look like `feat/m1-youtube-search`. Commit messages use Conventional Commits (`feat:`, `chore:`, `ci:`).
 
 ## Working rules
