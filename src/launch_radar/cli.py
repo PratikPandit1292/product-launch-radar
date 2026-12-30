@@ -6,6 +6,8 @@
     launch-radar topics "iPhone 17"
     launch-radar totals "iPhone 17"
     launch-radar report "iPhone 17"
+    launch-radar db upgrade
+    launch-radar db status
 
 Exit codes (the scheduler at M4 relies on them):
     0  the run finished (collect: the run file was written; extract and comments: every
@@ -14,11 +16,12 @@ Exit codes (the scheduler at M4 relies on them):
        report: the report was saved, even if some topic cards failed: they are listed)
     1  the run failed: not enough quota, YouTube refused the request, no connection, an
        unreadable run file, or (extract, comments) every LLM provider ran out before the end,
-       or (topics, totals, report) a broken topics file, (topics) no LLM answer could be
-       used, or (report) every LLM provider ran out before the last card (the report is saved)
+       (topics, totals, report) a broken topics file, (topics) no LLM answer could be
+       used, (report) every LLM provider ran out before the last card (the report is saved),
+       or (db) the database cannot be reached or refused the change
     2  the command was used wrongly: no API key, an empty product name, (extract,
        comments) no run file for the product yet, (topics, totals, report) nothing labelled
-       yet, or (report) no topics file yet
+       yet, (report) no topics file yet, or (db) no usable DATABASE_URL
 Error messages are one line and never contain the API key.
 """
 
@@ -41,6 +44,7 @@ from launch_radar.comments import (
     load_run_comments,
 )
 from launch_radar.config import Settings
+from launch_radar.db import DatabaseError, DatabaseStatus, connect, status, upgrade
 from launch_radar.extract import (
     MAIN,
     ExtractSummary,
@@ -194,6 +198,12 @@ def build_parser() -> argparse.ArgumentParser:
         "report", help="write the report: a card per topic with numbers, reasons and links (LLM)"
     )
     report.add_argument("product", help='product name, e.g. "iPhone 17"')
+    db = commands.add_parser("db", help="set up or check the PostgreSQL database")
+    db.add_argument(
+        "action",
+        choices=("upgrade", "status"),
+        help="upgrade: build the tables or bring them up to date; status: show version and rows",
+    )
     return parser
 
 
@@ -285,6 +295,8 @@ def main(
 
     settings = load_settings()
     setup_logging(settings.log_level)
+    if args.command == "db":
+        return run_db(args.action, settings, out, err)
     product = " ".join(args.product.split())
     if not product:
         print("Error: product name cannot be empty", file=err)
@@ -669,4 +681,36 @@ def run_report(
         print(f"Error: stopped early, every LLM provider is out: {result.stopped}", file=err)
         print("The report is saved without those cards; run again later.", file=err)
         return EXIT_FAILED
+    return EXIT_OK
+
+
+def print_db_status(s: DatabaseStatus, out: TextIO) -> None:
+    print(f"Database    : {s.address}", file=out)
+    if s.version is None:
+        print("Version     : no tables yet. Run: launch-radar db upgrade", file=out)
+        return
+    note = "up to date" if s.up_to_date else (
+        f"this code expects {s.latest}. Run: launch-radar db upgrade")
+    print(f"Version     : {s.version} ({note})", file=out)
+    for table, count in s.rows.items():
+        print(f"  {table:<14} {count:>7} rows", file=out)
+
+
+def run_db(action: str, settings: Settings, out: TextIO, err: TextIO) -> int:
+    if not settings.database_url:
+        print("Error: DATABASE_URL is not set. Add it to .env (see .env.example)", file=err)
+        return EXIT_USAGE
+    try:
+        engine = connect(settings.database_url)
+    except DatabaseError as exc:
+        print(f"Error: {exc}", file=err)
+        return EXIT_USAGE
+    try:
+        result = upgrade(engine) if action == "upgrade" else status(engine)
+    except DatabaseError as exc:
+        print(f"Error: {exc}", file=err)
+        return EXIT_FAILED
+    finally:
+        engine.dispose()
+    print_db_status(result, out)
     return EXIT_OK
