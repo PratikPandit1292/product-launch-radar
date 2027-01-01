@@ -38,6 +38,9 @@ Every pull request adds one line under **[Unreleased]**.
 - `launch-radar db backup` saves the whole database in `data/backups/`; `launch-radar run` does
   it once a day. The newest 7 are kept, and each one is deleted when the oldest YouTube data
   inside it is due (NFR-07). `db status` shows the last one.
+- `launch-radar db restore <file> --yes` replaces the database with a backup, all or nothing. It
+  first saves the current database, and afterwards updates old tables and deletes data that is
+  too old by now (NFR-07).
 
 ### Changed
 - `launch-radar collect` of a watched product fetches only what is new: videos published since

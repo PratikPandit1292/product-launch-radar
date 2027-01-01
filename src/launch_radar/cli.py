@@ -18,6 +18,7 @@
     launch-radar db status
     launch-radar db import
     launch-radar db backup
+    launch-radar db restore data/backups/<file> --yes
 
 Exit codes (the scheduler at M4 relies on them):
     0  the run finished (collect: the run file was written, or the product is outside its
@@ -32,7 +33,7 @@ Exit codes (the scheduler at M4 relies on them):
        (topics) no LLM answer could be used, or --move named something that does not exist,
        (report) every LLM provider ran out before the last card (the report is saved), or
        the database cannot be reached, is not up to date or refused the change,
-       (db backup) PostgreSQL's pg_dump failed,
+       (db backup, db restore) PostgreSQL's own programs failed or the file is no backup,
        or (run) at least one product has to be tried again, or (schedule) Windows refused or
        the folder has no .env
     2  the command was used wrongly: no API key, an empty product name, (watch) no launch
@@ -86,6 +87,7 @@ from launch_radar.db.backup import (
     pg_dump,
 )
 from launch_radar.db.importer import DEFAULT_DATA_DIR, Importer, ImportResult
+from launch_radar.db.restore import check_backup, restore
 from launch_radar.db.store import NoDatabaseError, OpenStore, RunInfo, Store, open_store
 from launch_radar.extract import (
     MAIN,
@@ -303,14 +305,26 @@ def build_parser() -> argparse.ArgumentParser:
     db = commands.add_parser("db", help="set up or check the PostgreSQL database")
     db.add_argument(
         "action",
-        choices=("upgrade", "status", "import", "backup"),
+        choices=("upgrade", "status", "import", "backup", "restore"),
         help="upgrade: build the tables or bring them up to date; status: show version and "
         "rows; import: copy the saved JSON files into the database (safe to repeat); backup: "
-        "save the whole database in data/backups (`launch-radar run` does it daily)",
+        "save the whole database in data/backups (`launch-radar run` does it daily); restore: "
+        "replace everything in the database with a backup",
+    )
+    db.add_argument(
+        "file", nargs="?", type=Path, help="restore: the backup, e.g. data/backups/<name>.dump"
+    )
+    db.add_argument(
+        "--yes", action="store_true",
+        help="restore: really do it; without it, only say what would happen",
+    )
+    db.add_argument(
+        "--no-safety-backup", action="store_true",
+        help="restore: do not back up the current database first, for when it is broken",
     )
     db.add_argument(
         "--data", type=Path, default=DEFAULT_DATA_DIR, metavar="PATH",
-        help="import and backup: the data folder (default: data)",
+        help="import, backup and restore: the data folder (default: data)",
     )
     return parser
 
@@ -433,6 +447,12 @@ def main(
     settings = load_settings()
     setup_logging(settings.log_level)
     if args.command == "db":
+        if args.action == "restore":
+            return run_restore(args, settings, clock(), dump, out, err)
+        if args.file or args.yes or args.no_safety_backup:
+            print("Error: a file, --yes and --no-safety-backup only go with `db restore`",
+                  file=err)
+            return EXIT_USAGE
         return run_db(args.action, settings, out, err, args.data, clock(), dump)
     if args.command == "schedule":
         return run_schedule(args, task or WindowsTask(), data_dir, clock(), out, err)
@@ -1279,4 +1299,60 @@ def run_db(
     last = f"{backups[0].made.astimezone():%Y-%m-%d %H:%M}, {len(backups)} kept" if backups else (
         "none yet. Make one: launch-radar db backup")
     print(f"Last backup : {last}", file=out)
+    return EXIT_OK
+
+
+def run_restore(
+    args: argparse.Namespace, settings: Settings, now: datetime, dump: Dump,
+    out: TextIO, err: TextIO,
+) -> int:
+    if args.file is None:
+        print("Error: say which backup, e.g. launch-radar db restore data/backups/<name>.dump",
+              file=err)
+        return EXIT_USAGE
+    if not settings.database_url:
+        print("Error: DATABASE_URL is not set. Add it to .env (see .env.example)", file=err)
+        return EXIT_USAGE
+
+    def progress(line: str) -> None:
+        print(line, file=out, flush=True)
+
+    folder = args.data / "backups"
+    engine = None
+    try:
+        backup = check_backup(args.file)
+        engine = connect(settings.database_url)
+        before = status(engine)
+        made = f"{backup.made.astimezone():%Y-%m-%d %H:%M}" if backup.made else "unknown"
+        progress(f"Backup from : {made} (tables version {backup.version})")
+        progress(f"Replaces    : {before.address}, {sum(before.rows.values())} rows")
+        if not args.yes:
+            progress("Nothing was changed. Everything saved after the backup would be lost. "
+                     "To do it, add --yes")
+            return EXIT_OK
+        store = Store(engine)
+        with store.run_lock() as mine:
+            if not mine:
+                print("Error: `launch-radar run` is busy. Try again when it is done", file=err)
+                return EXIT_FAILED
+            if before.rows and not args.no_safety_backup:
+                try:
+                    require_up_to_date(engine)
+                    safety = make_backup(
+                        store, settings.database_url, folder, now, dump, spare=args.file)
+                except (BackupError, DatabaseError) as exc:
+                    print(f"Error: nothing was changed, because the current database could not "
+                          f"be backed up first: {exc}. If it is broken, add --no-safety-backup",
+                          file=err)
+                    return EXIT_FAILED
+                progress(f"Safety copy : {safety.path}")
+            restore(engine, settings.database_url, backup, folder, now, progress)
+        after = status(engine)
+    except (BackupError, DatabaseError) as exc:
+        print(f"Error: {exc}", file=err)
+        return EXIT_FAILED
+    finally:
+        if engine is not None:
+            engine.dispose()
+    print_db_status(after, out)
     return EXIT_OK
