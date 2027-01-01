@@ -11,6 +11,9 @@
     launch-radar report "iPhone 17"
     launch-radar run
     launch-radar run --dry-run
+    launch-radar schedule on --at 19:00
+    launch-radar schedule status
+    launch-radar schedule off
     launch-radar db upgrade
     launch-radar db status
     launch-radar db import
@@ -21,13 +24,15 @@ Exit codes (the scheduler at M4 relies on them):
        chosen video was handled, even if some pieces or batches failed: they are listed;
        topics: the mapping was saved, or was already up to date; totals: the counts were saved;
        report: the report was saved, even if some topic cards failed: they are listed;
-       run: everything due was done, nothing was due, or another run is still busy)
+       run: everything due was done, nothing was due, or another run is still busy;
+       schedule: switched on or off, or its status shown)
     1  the run failed: not enough quota, YouTube refused the request, no connection, an
        unreadable run file, or (extract, comments) every LLM provider ran out before the end,
        (topics) no LLM answer could be used, or --move named something that does not exist,
        (report) every LLM provider ran out before the last card (the report is saved), or
        the database cannot be reached, is not up to date or refused the change,
-       or (run) at least one product has to be tried again
+       or (run) at least one product has to be tried again, or (schedule) Windows refused or
+       the folder has no .env
     2  the command was used wrongly: no API key, an empty product name, (watch) no launch
        date or one whose 28 days are already over, (history) no runs yet, (extract,
        comments) no run for the product yet, (topics, totals, report) nothing labelled
@@ -44,7 +49,7 @@ import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import fields
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 from types import FrameType
 from typing import Any, Protocol, TextIO, TypeVar, cast
@@ -105,6 +110,7 @@ from launch_radar.totals import (
 )
 from launch_radar.transcripts import YouTubeTranscriptProvider
 from launch_radar.window import WINDOW_DAYS, WatchedProduct, Window
+from launch_radar.windows_task import DEFAULT_START, ScheduleError, WindowsTask
 from launch_radar.youtube import YouTubeClient, error_reason
 
 EXIT_OK = 0
@@ -271,6 +277,19 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--dry-run", action="store_true", help="only say what is due; change nothing"
     )
+    schedule = commands.add_parser(
+        "schedule", help="let Windows start `launch-radar run` every evening"
+    )
+    schedule.add_argument(
+        "action", choices=("on", "off", "status"),
+        help="on: make or replace the Windows task; off: remove it; status: show the next and "
+        "last start",
+    )
+    schedule.add_argument(
+        "--at", type=_clock_time, metavar="HH:MM",
+        help=f"on: the first start of the evening (default: {DEFAULT_START:%H:%M}); second "
+        "tries follow 2 and 4 hours later",
+    )
     db = commands.add_parser("db", help="set up or check the PostgreSQL database")
     db.add_argument(
         "action",
@@ -291,6 +310,13 @@ def _date(value: str) -> date:
     except ValueError:
         raise argparse.ArgumentTypeError(
             f"{value!r} is not a date like 2027-01-15") from None
+
+
+def _clock_time(value: str) -> time:
+    try:
+        return datetime.strptime(value, "%H:%M").time()
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a time like 19:00") from None
 
 
 def _positive_int(value: str) -> int:
@@ -386,6 +412,7 @@ def main(
     today: Callable[[], date] = date.today,
     data_dir: Path = DEFAULT_DATA_DIR,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    task: WindowsTask | None = None,
 ) -> int:
     out = out or sys.stdout
     err = err or sys.stderr
@@ -395,6 +422,8 @@ def main(
     setup_logging(settings.log_level)
     if args.command == "db":
         return run_db(args.action, settings, out, err, args.data)
+    if args.command == "schedule":
+        return run_schedule(args, task or WindowsTask(), data_dir, clock(), out, err)
     if args.command == "watch" and args.product is None:
         return list_products(args, settings, open_store, today(), out, err)
     day = today()
@@ -1120,6 +1149,42 @@ def run_due(
     except KeyboardInterrupt:
         print("Stopped. The next run goes on from here.", file=err)
         return EXIT_FAILED
+
+
+def run_schedule(
+    args: argparse.Namespace, task: WindowsTask, data_dir: Path, now: datetime,
+    out: TextIO, err: TextIO,
+) -> int:
+    if args.at is not None and args.action != "on":
+        print("Error: --at only goes with `schedule on`", file=err)
+        return EXIT_USAGE
+    try:
+        if args.action == "off":
+            print(f"Schedule    : {'off' if task.turn_off() else 'was already off'}", file=out)
+            return EXIT_OK
+        if args.action == "on":
+            local = now.astimezone().replace(tzinfo=None)
+            task.turn_on(Path.cwd(), args.at or DEFAULT_START, local)
+        status = task.status()
+    except ScheduleError as exc:
+        print(f"Error: {exc}", file=err)
+        return EXIT_FAILED
+    if status is None:
+        print("Schedule    : off. Switch it on with: launch-radar schedule on", file=out)
+        return EXIT_OK
+    starts = ", ".join(f"{start:%H:%M}" for start in status.starts)
+    state = "on" if status.enabled else "disabled in Windows"
+    print(f"Schedule    : {state}, every day at {starts}", file=out)
+    if status.next_start is not None:
+        print(f"Next start  : {status.next_start:%Y-%m-%d %H:%M}", file=out)
+    began = f"{status.last_start:%Y-%m-%d %H:%M}, " if status.last_start else ""
+    print(f"Last start  : {began}{status.result_text()}", file=out)
+    logs = sorted((data_dir / "logs").glob("*.log"))
+    if logs:
+        print(f"Newest log  : {logs[-1]}", file=out)
+    if status.folder != Path.cwd():
+        print(f"Note        : it runs in another folder: {status.folder}", file=out)
+    return EXIT_OK
 
 
 def print_db_status(s: DatabaseStatus, out: TextIO) -> None:

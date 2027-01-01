@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +39,7 @@ from launch_radar.report import NoTopicsError, ReportResult
 from launch_radar.topics import NoTopicNamesError, TopicMap, TopicResult
 from launch_radar.totals import NothingToCountError, Totals
 from launch_radar.window import WatchedProduct, Window
+from launch_radar.windows_task import NEVER_RUN, ScheduleError, TaskStatus, WindowsTask
 
 SECRET = "AIzaSECRET-TEST-KEY-0000000000000000000"
 
@@ -1291,3 +1292,97 @@ def test_run_needs_a_database(tmp_path: Path) -> None:
                 data_dir=tmp_path, today=lambda: DAY_7)
     assert code == EXIT_USAGE
     assert "DATABASE_URL is not set" in out.getvalue()
+
+
+# --- schedule ------------------------------------------------------------------------
+
+
+class FakeTask(WindowsTask):
+    """Never reaches Windows: every method that would is replaced."""
+
+    def __init__(self, status: TaskStatus | None = None, error: str = "") -> None:
+        self.saved = status
+        self.error = error
+        self.calls: list[Any] = []
+
+    def _note(self, *call: Any) -> None:
+        self.calls.append(call)
+        if self.error:
+            raise ScheduleError(self.error)
+
+    def turn_on(self, folder: Path, first: time, now: datetime, **options: Any) -> None:
+        self._note("on", folder, first)
+        self.saved = TaskStatus(
+            True, folder, (first,), datetime(2027, 1, 16, 19), None, NEVER_RUN)
+
+    def turn_off(self) -> bool:
+        self._note("off")
+        return self.saved is not None
+
+    def status(self) -> TaskStatus | None:
+        self._note("status")
+        return self.saved
+
+
+def run_schedule_cli(argv: list[str], task: FakeTask, data: Path) -> tuple[int, str]:
+    out = io.StringIO()
+    code = main(["schedule", *argv], load_settings=lambda: Settings(), out=out, err=out,
+                task=task, data_dir=data)
+    return code, out.getvalue()
+
+
+def test_schedule_on_uses_this_folder_and_19_00(tmp_path: Path) -> None:
+    task = FakeTask()
+    code, output = run_schedule_cli(["on"], task, tmp_path)
+    assert code == EXIT_OK
+    assert task.calls[0] == ("on", Path.cwd(), time(19, 0))
+    assert "Schedule    : on, every day at 19:00" in output
+    assert "Next start  : 2027-01-16 19:00" in output
+    assert "Last start  : not started yet" in output
+    run_schedule_cli(["on", "--at", "20:30"], task, tmp_path)
+    assert task.calls[2][2] == time(20, 30)
+
+
+def test_schedule_status_shows_the_last_result_and_log(tmp_path: Path) -> None:
+    (tmp_path / "logs").mkdir()
+    for name in ("2027-01-14T19-00-01.log", "2027-01-15T19-00-01.log"):
+        (tmp_path / "logs" / name).write_text("")
+    last = datetime(2027, 1, 15, 19, 0, 1)
+    status = TaskStatus(True, Path("elsewhere"), (time(19),), None, last, 1)
+    code, output = run_schedule_cli(["status"], FakeTask(status), tmp_path)
+    assert code == EXIT_OK
+    assert "Last start  : 2027-01-15 19:00, failed, tried again" in output
+    assert "2027-01-15T19-00-01.log" in output
+    assert "another folder: elsewhere" in output
+
+
+def test_schedule_status_when_off_or_disabled(tmp_path: Path) -> None:
+    assert "Schedule    : off" in run_schedule_cli(["status"], FakeTask(), tmp_path)[1]
+    status = TaskStatus(False, Path.cwd(), (time(19),), None, None, NEVER_RUN)
+    assert "disabled in Windows" in run_schedule_cli(["status"], FakeTask(status), tmp_path)[1]
+
+
+def test_schedule_off_twice_is_fine(tmp_path: Path) -> None:
+    status = TaskStatus(True, Path.cwd(), (time(19),), None, None, 0)
+    assert run_schedule_cli(["off"], FakeTask(status), tmp_path) == (
+        EXIT_OK, "Schedule    : off\n")
+    assert run_schedule_cli(["off"], FakeTask(), tmp_path) == (
+        EXIT_OK, "Schedule    : was already off\n")
+
+
+def test_schedule_problems_exit_1(tmp_path: Path) -> None:
+    for action in ("on", "off", "status"):
+        code, output = run_schedule_cli([action], FakeTask(error="Windows refused: x"), tmp_path)
+        assert (code, output) == (EXIT_FAILED, "Error: Windows refused: x\n")
+
+
+@pytest.mark.parametrize("argv", [["on", "--at", "7pm"], ["on", "--at", "25:00"],
+                                  ["off", "--at", "19:00"], []])
+def test_schedule_usage_errors(argv: list[str], tmp_path: Path) -> None:
+    task = FakeTask()
+    try:
+        code, _ = run_schedule_cli(argv, task, tmp_path)
+    except SystemExit as stop:
+        code = int(str(stop.code))
+    assert code == EXIT_USAGE
+    assert task.calls == []

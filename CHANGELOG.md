@@ -32,6 +32,9 @@ Every pull request adds one line under **[Unreleased]**.
   clean-up, collect, extract, comments, topics, totals and the weekly report. Unfinished work
   goes on at the next start, two runs never overlap, and each run writes a log with step times
   to `data/logs/`; `--dry-run` only says what is due (D11, FR-21, NFR-04, NFR-07, NFR-09).
+- `launch-radar schedule on`, `off` and `status`: a Windows task starts `launch-radar run` every
+  evening at 19:00, with second tries at 21:00 and 23:00 and a catch-up start after the laptop
+  was off. It needs no admin rights or password (D3).
 
 ### Changed
 - `launch-radar collect` of a watched product fetches only what is new: videos published since
