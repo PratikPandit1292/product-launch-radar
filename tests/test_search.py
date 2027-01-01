@@ -84,6 +84,12 @@ def _client(
     return YouTubeClient("fake-key", quota, httpx.Client(transport=httpx.MockTransport(handler)))
 
 
+def test_known_videos_are_left_out_before_the_limit() -> None:
+    client = _client({REVIEW: ["a", "b", "c", "d"]}, QuotaTracker())
+    hits = collect_videos(client, "P", max_videos=2, known={"a", "c"})
+    assert [h.video_id for h in hits] == ["b", "d"]
+
+
 REVIEW, UNBOXING, FIRST, HINDI = build_queries("P")
 
 

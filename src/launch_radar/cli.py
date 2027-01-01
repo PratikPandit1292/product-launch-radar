@@ -106,7 +106,9 @@ T = TypeVar("T")
 class RunsCollection(Protocol):
     """What the CLI needs from a collector, so tests can pass a fake one."""
 
-    def collect(self, product_name: str, keywords: Sequence[str] = ()) -> RunResult: ...
+    def collect(
+        self, product_name: str, keywords: Sequence[str] = (), window: Window | None = None
+    ) -> RunResult: ...
 
 
 class ExtractRunning(Protocol):
@@ -296,6 +298,13 @@ def print_summary(run: RunResult, out: TextIO) -> None:
         f"metadata only {c.get('quality_metadata_only', 0)})",
         file=out,
     )
+    if c.get("monitoring_run"):
+        print(
+            f"Since before: {c.get('videos_new', 0)} new videos, "
+            f"{c.get('videos_refreshed', 0)} with new comments, "
+            f"{c.get('videos_tried_again', 0)} tried again",
+            file=out,
+        )
     print(f"Comments    : {c.get('comments', 0)}", file=out)
     print(
         f"Transcripts : ok {c.get('transcripts_ok', 0)}, "
@@ -513,9 +522,11 @@ def run_collect(
             if reason:
                 print(f"Nothing to collect: {reason}.", file=out)
                 return EXIT_OK
-            saved = watched.keywords if watched is not None and watched.window else ()
+            window = watched.window if watched is not None else None
+            saved = watched.keywords if watched is not None and window is not None else ()
             collecting = True
-            run = make_collector(settings, store).collect(product, args.keywords or list(saved))
+            run = make_collector(settings, store).collect(
+                product, args.keywords or list(saved), window)
     except NoDatabaseError as exc:
         print(f"Error: {exc}", file=err)
         return EXIT_USAGE

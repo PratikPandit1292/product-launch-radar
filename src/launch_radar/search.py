@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
+from datetime import datetime
 
 import httpx
 
@@ -22,7 +23,7 @@ QUERY_TEMPLATES = (
 # Protects the daily search budget: the risk register plans 4 to 8 searches per run.
 MAX_QUERIES = 8
 
-# Decision D12: at most 50 videos per product.
+# Decision D12: at most 50 new videos per run.
 MAX_VIDEOS = 50
 
 
@@ -63,10 +64,13 @@ def _is_retryable(exc: httpx.HTTPError) -> bool:
     return isinstance(exc, httpx.TransportError)
 
 
-def _merge_round_robin(result_lists: Sequence[list[VideoHit]], limit: int) -> list[VideoHit]:
-    """Take rank 1 of every list, then rank 2, ..., keeping each video once."""
+def _merge_round_robin(
+    result_lists: Sequence[list[VideoHit]], limit: int, known: Collection[str] = ()
+) -> list[VideoHit]:
+    """Take rank 1 of every list, then rank 2, ..., keeping each video once and leaving out
+    the known ones."""
     merged: list[VideoHit] = []
-    seen: set[str] = set()
+    seen: set[str] = set(known)
     longest = max((len(hits) for hits in result_lists), default=0)
     for rank in range(longest):
         for hits in result_lists:
@@ -83,8 +87,12 @@ def collect_videos(
     product_name: str,
     keywords: Iterable[str] = (),
     max_videos: int = MAX_VIDEOS,
+    *,
+    published_after: datetime | None = None,
+    known: Collection[str] = (),
 ) -> list[VideoHit]:
-    """Run every query for the product and return up to `max_videos` unique videos.
+    """Run every query for the product and return up to `max_videos` unique videos that are
+    not in `known`, optionally only those published after a moment (FR-06).
 
     Refuses to start if the search budget cannot cover all queries (NFR-03). A server
     error or timeout on one query is logged and skipped (NFR-04); other errors raise.
@@ -97,13 +105,14 @@ def collect_videos(
     result_lists: list[list[VideoHit]] = []
     for query in queries:
         try:
-            result_lists.append(client.search_videos(query, max_results=MAX_RESULTS_PER_PAGE))
+            result_lists.append(client.search_videos(
+                query, max_results=MAX_RESULTS_PER_PAGE, published_after=published_after))
         except httpx.HTTPError as exc:
             if not _is_retryable(exc):
                 raise
             logger.warning("Search failed for %r, continuing without it (%r)", query, exc)
 
-    videos = _merge_round_robin(result_lists, max_videos)
+    videos = _merge_round_robin(result_lists, max_videos, known)
     total = sum(len(hits) for hits in result_lists)
     unique = len({hit.video_id for hits in result_lists for hit in hits})
     logger.info(

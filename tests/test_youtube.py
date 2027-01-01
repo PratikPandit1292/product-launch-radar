@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -75,6 +76,20 @@ def test_search_returns_hits_and_charges_quota() -> None:
     assert hits[0].title == "iPhone review"
     assert quota.search_calls_used == 1
     assert quota.units_used == 0
+
+
+def test_search_can_ask_for_newer_videos_only() -> None:
+    sent: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.params.get("publishedAfter"))
+        return httpx.Response(200, json={})
+
+    client = _mock_client(handler, QuotaTracker())
+    client.search_videos("x")
+    india = timezone(timedelta(hours=5, minutes=30))
+    client.search_videos("x", published_after=datetime(2027, 1, 15, 5, 30, tzinfo=india))
+    assert sent == [None, "2027-01-15T00:00:00Z"]
 
 
 def test_search_with_no_items_returns_empty_list() -> None:

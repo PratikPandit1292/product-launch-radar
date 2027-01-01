@@ -28,6 +28,11 @@ Every pull request adds one line under **[Unreleased]**.
   midnight Pacific time) over all products, instead of per run (NFR-03).
 
 ### Changed
+- `launch-radar collect` of a watched product fetches only what is new: videos published since
+  the last good run (the first run starts 7 days before the launch), the newest comments of the
+  15 videos that gained the most, and whatever failed before. `extract` and `comments` then
+  still find every unfinished video of the launch (FR-06).
+- At most 50 new videos per run, instead of 50 per product (D12).
 - `launch-radar collect` also saves each run to the database, so it now needs `DATABASE_URL`.
   The database is checked before any quota is spent. Run files are still written, for the
   evaluation tools (M4 step 2, part 2).

@@ -21,6 +21,7 @@ from launch_radar.cli import (
     build_parser,
     default_collector,
     main,
+    print_summary,
 )
 from launch_radar.collector import RunResult, RunSummary
 from launch_radar.comments import CommentSummary, RunComments
@@ -33,7 +34,7 @@ from launch_radar.quota import QuotaExceededError
 from launch_radar.report import NoTopicsError, ReportResult
 from launch_radar.topics import NoTopicNamesError, TopicMap, TopicResult
 from launch_radar.totals import NothingToCountError, Totals
-from launch_radar.window import WatchedProduct
+from launch_radar.window import WatchedProduct, Window
 
 SECRET = "AIzaSECRET-TEST-KEY-0000000000000000000"
 
@@ -64,8 +65,12 @@ class FakeCollector:
     def __init__(self, error: BaseException | None = None) -> None:
         self.error = error
         self.calls: list[tuple[str, list[str]]] = []
+        self.windows: list[Window | None] = []
 
-    def collect(self, product_name: str, keywords: Sequence[str] = ()) -> RunResult:
+    def collect(
+        self, product_name: str, keywords: Sequence[str] = (), window: Window | None = None
+    ) -> RunResult:
+        self.windows.append(window)
         self.calls.append((product_name, list(keywords)))
         if self.error is not None:
             raise self.error
@@ -149,6 +154,16 @@ def test_success_prints_summary_and_exits_0() -> None:
 
 
 # --- usage errors (exit 2) -------------------------------------------------
+
+
+def test_a_monitoring_run_says_what_is_new() -> None:
+    result = run_result()
+    result.summary.counts.update(
+        monitoring_run=1, videos_new=3, videos_refreshed=15, videos_tried_again=2)
+    out = io.StringIO()
+    print_summary(result, out)
+    assert "Since before: 3 new videos, 15 with new comments, 2 tried again" in out.getvalue()
+    assert "Since before" not in run_cli(["collect", "iPhone 17"], FakeCollector())[1]
 
 
 def test_missing_key_exits_2_without_running() -> None:
@@ -333,7 +348,7 @@ def test_collect_runs_only_inside_the_window(watch_cli: WatchCli) -> None:
     for _ in range(2):  # the second time it is already completed
         code, out, _ = watch_cli("2027-02-12", "collect", "Phone X")
         assert code == EXIT_OK and "the 28 days of Phone X ended on 2027-02-11" in out
-    assert len(watch_cli.collector.calls) == 3
+    assert watch_cli.collector.windows == [Window.from_launch(date(2027, 1, 15))] * 3
     saved = watch_cli.store.load_product("Phone X")
     assert saved is not None and saved.completed
 

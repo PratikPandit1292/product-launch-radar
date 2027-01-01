@@ -63,7 +63,7 @@ docs/
 | D9 | Test coverage target: at least 70% on core logic, CI must be green to merge | |
 | D10 | Single user, no login. Dashboard runs locally or behind a private link | |
 | D11 | Run cadence: daily in week 1, every 2 to 3 days in weeks 2 and 3, twice in week 4, final report on day 28 | |
-| D12 | Max 50 videos per product, top 15 videos get comment refreshes | |
+| D12 | Max 50 new videos per run, top 15 videos get comment refreshes | Was "per product" until M4: a product that reached 50 on launch day would never have got a new video (FR-06) |
 
 ---
 
