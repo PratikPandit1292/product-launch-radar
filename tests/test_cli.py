@@ -5,7 +5,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,7 @@ from launch_radar.cli import (
     EXIT_OK,
     EXIT_USAGE,
     build_parser,
+    default_collector,
     main,
 )
 from launch_radar.collector import RunResult, RunSummary
@@ -335,6 +336,39 @@ def test_collect_runs_only_inside_the_window(watch_cli: WatchCli) -> None:
     assert len(watch_cli.collector.calls) == 3
     saved = watch_cli.store.load_product("Phone X")
     assert saved is not None and saved.completed
+
+
+def test_history_lists_every_run(watch_cli: WatchCli) -> None:
+    code, _, err = watch_cli("2027-01-15", "history", "Phone X")
+    assert code == EXIT_USAGE and 'launch-radar collect "Phone X"' in err
+    at = datetime(2027, 1, 15, 9, 0, tzinfo=UTC)
+    store = watch_cli.store
+    for hour in range(3):
+        store.start_run("Phone X", at + timedelta(hours=hour), search_calls=5, units=51)
+    store.save_run({"summary": {
+        "product": "Phone X", "started_at": at.isoformat(), "counts": {"videos": 2, "comments": 9},
+        "quota": {"search_calls_used": 4, "units_used": 3}}, "videos": []})
+    store.fail_run("Phone X", at + timedelta(hours=1), at + timedelta(hours=2), "no connection",
+                   search_calls=1, units=0)
+    code, out, _ = watch_cli("2027-01-15", "history", "Phone X")
+    assert code == EXIT_OK
+    killed, failed, ok = out.splitlines()
+    assert ok.startswith(at.astimezone().strftime("%Y-%m-%d %H:%M"))
+    assert ok.endswith("ok      2 videos, 9 comments, 4 searches, 3 units")
+    assert failed.endswith("failed  no connection (1 searches, 0 units)")
+    assert "not finished" in killed and "(up to 5 searches, 51 units)" in killed
+
+
+def test_the_collector_starts_with_what_today_already_used(
+    built_db: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)  # the real collector cleans up data/ in the current folder
+    store = Store(built_db)
+    store.start_run("Phone X", datetime.now(UTC), search_calls=78, units=51)
+    collector = default_collector(Settings(youtube_api_key=SECRET), store)
+    with pytest.raises(QuotaExceededError, match="only 2 of 80 remain today"):
+        collector.collect("Phone Y")
+    assert store.load_history("Phone Y")[0].status == "failed"
 
 
 # --- python -m launch_radar ------------------------------------------------

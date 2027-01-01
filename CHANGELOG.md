@@ -23,6 +23,9 @@ Every pull request adds one line under **[Unreleased]**.
   its launch date and remembers its keywords; `launch-radar watch` lists the products. Outside
   the window `collect` does nothing, and after it the product is marked completed (FR-01, FR-21,
   ADR-0005).
+- Run history: every `collect` run is saved when it starts, failed and killed ones too, and
+  `launch-radar history "iPhone 17"` lists them. The YouTube limits now count per day (from
+  midnight Pacific time) over all products, instead of per run (NFR-03).
 
 ### Changed
 - `launch-radar collect` also saves each run to the database, so it now needs `DATABASE_URL`.

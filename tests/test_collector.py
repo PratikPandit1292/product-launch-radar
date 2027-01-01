@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import Engine, select
 
 from launch_radar.cache import JsonCache
-from launch_radar.collector import Collector, RunStore, grade, slugify
+from launch_radar.collector import Collector, RunStore, failure_reason, grade, slugify
 from launch_radar.db import DatabaseError
 from launch_radar.db.models import Comment as CommentRow
 from launch_radar.db.models import Transcript as TranscriptRow
@@ -132,9 +132,22 @@ class FakeStore:
 
     world: World
     purged: dict[str, int] = field(default_factory=dict)  # what purge() reports
-    fail_on: str = ""  # "purge" or "save"
+    fail_on: str = ""  # "purge", "save" or "everything"
+    history: list[tuple[Any, ...]] = field(default_factory=list)
     saved: list[tuple[dict[str, Any], FetchTimes]] = field(default_factory=list)
     purge_calls: list[tuple[datetime, int]] = field(default_factory=list)  # time, requests so far
+
+    def start_run(self, product: str, started_at: datetime, *, search_calls: int,
+                  units: int) -> None:
+        if self.fail_on == "everything":
+            raise DatabaseError("database is down")
+        self.history.append(("running", product, search_calls, units))
+
+    def fail_run(self, product: str, started_at: datetime, finished_at: datetime, reason: str,
+                 *, search_calls: int, units: int) -> None:
+        if self.fail_on == "purge":
+            raise DatabaseError("database is down")
+        self.history.append(("failed", reason, search_calls, units))
 
     def save_run(self, record: dict[str, Any], fetched: FetchTimes) -> None:
         if self.fail_on == "save":
@@ -450,6 +463,52 @@ def test_a_dead_database_stops_the_run_for_free(tmp_path: Path) -> None:
     assert s.world.requests == s.world.transcript_calls == []
     assert (s.quota.search_calls_used, s.quota.units_used) == (0, 0)
     assert not (tmp_path / "runs").exists()
+
+
+def test_every_run_is_written_down_first_with_the_most_it_may_use(tmp_path: Path) -> None:
+    setup = make(tmp_path, FakeVideo(ids(1)[0]))
+    setup.collector.collect("Phone X", ["camera"])
+    assert setup.store.history == [("running", "Phone X", 5, 51)]  # a good run is saved later
+
+
+def test_a_failed_run_is_written_down_with_what_it_used(tmp_path: Path) -> None:
+    setup = make(tmp_path, FakeVideo(ids(1)[0]), quota=QuotaTracker(search_limit=3))
+    with pytest.raises(QuotaExceededError):
+        setup.collector.collect("Phone X")
+    assert setup.store.history[-1] == (
+        "failed", "not enough quota: Need 4 search calls but only 3 of 3 remain today", 0, 0)
+
+    setup = make(tmp_path / "b", FakeVideo(ids(1)[0]))
+    setup.store.fail_on = "save"
+    with pytest.raises(DatabaseError):
+        setup.collector.collect("Phone X")
+    status, reason, searches, units = setup.store.history[-1]
+    assert (status, reason) == ("failed", "the database refused the save or was lost")
+    assert (searches, units) == (setup.quota.search_calls_used, setup.quota.units_used) != (0, 0)
+
+
+def test_a_run_that_cannot_be_written_down_does_not_start(tmp_path: Path) -> None:
+    setup = make(tmp_path, FakeVideo(ids(1)[0]))
+    setup.store.fail_on = "everything"
+    with pytest.raises(DatabaseError):
+        setup.collector.collect("Phone X")
+    assert setup.store.world.requests == []
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (httpx.HTTPStatusError("x", request=httpx.Request("GET", "https://y/?key=SECRET"),
+                               response=httpx.Response(403, json={
+                                   "error": {"errors": [{"reason": "quotaExceeded"}]}})),
+         "YouTube refused the request (HTTP 403: quotaExceeded)"),
+        (httpx.ConnectTimeout("https://y/?key=SECRET"), "could not reach YouTube (ConnectTimeout)"),
+        (KeyboardInterrupt(), "stopped by hand"),
+        (RuntimeError("SECRET"), "unexpected error (RuntimeError)"),
+    ],
+)
+def test_failure_reasons_are_short_and_hold_no_address(error: BaseException, reason: str) -> None:
+    assert failure_reason(error) == reason
 
 
 def test_collected_runs_come_back_from_the_real_database(tmp_path: Path, built_db: Engine) -> None:

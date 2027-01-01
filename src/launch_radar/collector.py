@@ -9,6 +9,10 @@ lower data_quality grade.
 The clean-up uses the database before any quota is spent, so a run stops for free when the
 database is down. The run file is written first, so if only the database save fails, what was
 collected is kept and `launch-radar db import` can copy it in later.
+
+Every run is in the run history, failed ones too. It is written down at the start with the
+most quota it may use, and corrected at the end, so a run that is killed halfway can never make
+the daily count (NFR-03) too low.
 """
 
 from __future__ import annotations
@@ -24,12 +28,22 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+import httpx
+
 from launch_radar.cache import RETENTION_DAYS, JsonCache, fetch_times
+from launch_radar.db import DatabaseError
 from launch_radar.db.store import FetchTimes
 from launch_radar.naming import slugify as slugify  # re-exported for the other steps
+from launch_radar.quota import QuotaExceededError
 from launch_radar.search import MAX_VIDEOS, build_queries, collect_videos
 from launch_radar.transcripts import TranscriptProvider, TranscriptResult
-from launch_radar.youtube import MAX_RESULTS_PER_PAGE, CommentsResult, VideoDetails, YouTubeClient
+from launch_radar.youtube import (
+    MAX_RESULTS_PER_PAGE,
+    CommentsResult,
+    VideoDetails,
+    YouTubeClient,
+    error_reason,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +89,15 @@ class RunResult:
 class RunStore(Protocol):
     """What the collector needs from the database store, so tests can pass a fake one."""
 
+    def start_run(
+        self, product: str, started_at: datetime, *, search_calls: int, units: int
+    ) -> None: ...
+
+    def fail_run(
+        self, product: str, started_at: datetime, finished_at: datetime, reason: str, *,
+        search_calls: int, units: int,
+    ) -> None: ...
+
     def save_run(self, record: dict[str, Any], fetched: FetchTimes) -> None: ...
 
     def purge(self, now: datetime) -> dict[str, int]: ...
@@ -89,6 +112,22 @@ def grade(comments: CommentsResult, transcript: TranscriptResult) -> DataQuality
     if have_comments or have_transcript:
         return "partial"
     return "metadata_only"
+
+
+def failure_reason(exc: BaseException) -> str:
+    """One line for the run history. Never an address or a key."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        detail = error_reason(exc.response) or exc.response.reason_phrase
+        return f"YouTube refused the request (HTTP {exc.response.status_code}: {detail})"
+    if isinstance(exc, httpx.TransportError):
+        return f"could not reach YouTube ({type(exc).__name__})"
+    if isinstance(exc, QuotaExceededError):
+        return f"not enough quota: {exc}"
+    if isinstance(exc, DatabaseError):
+        return "the database refused the save or was lost"
+    if isinstance(exc, KeyboardInterrupt):
+        return "stopped by hand"
+    return f"unexpected error ({type(exc).__name__})"
 
 
 class Collector:
@@ -118,8 +157,30 @@ class Collector:
         self._store = store
 
     def collect(self, product_name: str, keywords: Iterable[str] = ()) -> RunResult:
+        """One run. Raises what stopped it, after writing that down in the run history."""
         keywords = list(keywords)
         started_at = self._clock()
+        queries = build_queries(product_name, keywords)
+        units = -(-MAX_VIDEOS // MAX_RESULTS_PER_PAGE) + MAX_VIDEOS  # details, then comments
+        self._store.start_run(product_name, started_at, search_calls=len(queries), units=units)
+        try:
+            return self._run(product_name, keywords, started_at, len(queries), units)
+        except BaseException as exc:
+            self._save_failure(product_name, started_at, exc)
+            raise
+
+    def _save_failure(self, product: str, started_at: datetime, exc: BaseException) -> None:
+        quota = self._client.quota
+        try:
+            self._store.fail_run(product, started_at, self._clock(), failure_reason(exc),
+                                 search_calls=quota.search_calls_used, units=quota.units_used)
+        except DatabaseError as lost:  # the first error is the one to report
+            logger.warning("The failed run could not be written down: %s", lost)
+
+    def _run(
+        self, product_name: str, keywords: list[str], started_at: datetime,
+        search_calls: int, units: int,
+    ) -> RunResult:
         stage_seconds: dict[str, float] = {}
         counts: Counter[str] = Counter()
         # When parts from the cache were really fetched, for the 30-day deletion (NFR-07).
@@ -138,11 +199,7 @@ class Collector:
         stage("cleanup", began)
 
         # NFR-03: refuse to start unless the worst case fits (all searches, details, comments).
-        queries = build_queries(product_name, keywords)
-        detail_batches = -(-MAX_VIDEOS // MAX_RESULTS_PER_PAGE)
-        self._client.quota.ensure_can_afford(
-            search_calls=len(queries), units=detail_batches + MAX_VIDEOS
-        )
+        self._client.quota.ensure_can_afford(search_calls=search_calls, units=units)
 
         began = self._timer()
         hits = collect_videos(self._client, product_name, keywords)

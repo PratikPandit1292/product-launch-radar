@@ -1,4 +1,5 @@
 import logging
+from datetime import UTC, datetime
 
 import pytest
 
@@ -7,6 +8,7 @@ from launch_radar.quota import (
     UNIT_LIMIT,
     QuotaExceededError,
     QuotaTracker,
+    quota_day_start,
 )
 
 
@@ -100,3 +102,27 @@ def test_log_summary_reports_both_counters(caplog: pytest.LogCaptureFixture) -> 
     with caplog.at_level(logging.INFO, logger="launch_radar.quota"):
         tracker.log_summary()
     assert "search calls 1/80, units 1/8000" in caplog.text
+
+
+def test_earlier_runs_of_the_day_count_against_the_limits() -> None:
+    tracker = QuotaTracker(search_calls_before=78, units_before=7_999)
+    tracker.charge("search.list")
+    tracker.charge("videos.list")
+    assert (tracker.search_calls_used, tracker.units_used) == (1, 1)  # this run only
+    assert (tracker.search_calls_remaining, tracker.units_remaining) == (1, 0)
+    with pytest.raises(QuotaExceededError, match="1 units but only 0 of 8000 remain today"):
+        tracker.charge("videos.list")
+    assert QuotaTracker(search_calls_before=99).search_calls_remaining == 0
+
+
+@pytest.mark.parametrize(
+    ("now", "start"),
+    [
+        # Pacific time is 8 hours behind UTC in winter and 7 in summer.
+        (datetime(2027, 1, 15, 7, 59, tzinfo=UTC), datetime(2027, 1, 14, 8, tzinfo=UTC)),
+        (datetime(2027, 1, 15, 8, 0, tzinfo=UTC), datetime(2027, 1, 15, 8, tzinfo=UTC)),
+        (datetime(2027, 7, 15, 7, 0, tzinfo=UTC), datetime(2027, 7, 15, 7, tzinfo=UTC)),
+    ],
+)
+def test_the_quota_day_starts_at_midnight_pacific(now: datetime, start: datetime) -> None:
+    assert quota_day_start(now) == start

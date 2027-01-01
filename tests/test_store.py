@@ -283,6 +283,27 @@ def test_a_run_changes_the_keywords_only_when_the_product_is_not_watched(store: 
     assert after is not None and after.keywords == ("price",) != before.keywords
 
 
+def test_the_history_has_good_failed_and_killed_runs(store: Store) -> None:
+    for day, product in ((0, "Phone X"), (1, "Phone X"), (2, "Phone X"), (2, "Phone Y")):
+        store.start_run(product, DAY1 + timedelta(days=day), search_calls=5, units=51)
+    store.save_run(run(DAY1, video()))  # closes the first one
+    store.fail_run("Phone X", DAY2, DAY2 + timedelta(minutes=2), "could not reach YouTube",
+                   search_calls=1, units=0)
+
+    killed, failed, ok = store.load_history("phone x")
+    assert (ok.status, ok.videos, ok.search_calls, ok.units) == ("ok", 1, 3, 52)
+    assert (failed.status, failed.error, failed.search_calls) == (
+        "failed", "could not reach YouTube", 1)
+    assert (killed.status, killed.finished_at, killed.units) == ("running", None, 51)
+    assert len(store.load_history("Phone X", limit=1)) == 1
+    assert loaded(store)["summary"]["started_at"] == run(DAY1)["summary"]["started_at"]
+
+    # All products count, and a killed run counts as the most it may have used.
+    assert store.quota_used_since(DAY1) == (3 + 1 + 5 + 5, 52 + 0 + 51 + 51)
+    assert store.quota_used_since(DAY2 + timedelta(minutes=1)) == (1 + 5 + 5, 51 + 51)
+    assert store.quota_used_since(DAY1 + timedelta(days=9)) == (0, 0)
+
+
 def test_scores_are_replaced_per_product(store: Store, built_db: Engine) -> None:
     def score(day: str | None, positive: int, **extra: str) -> dict[str, Any]:
         return {"date": day, "language": "en", "source": "comment", "group": "organic",

@@ -2,6 +2,7 @@
 
     launch-radar watch "iPhone 18" --launch 2027-09-18 -k camera
     launch-radar watch
+    launch-radar history "iPhone 17"
     launch-radar collect "iPhone 17" -k camera -k battery
     launch-radar extract "iPhone 17" --limit 3
     launch-radar comments "iPhone 17" --limit 3
@@ -24,7 +25,7 @@ Exit codes (the scheduler at M4 relies on them):
        (report) every LLM provider ran out before the last card (the report is saved), or
        the database cannot be reached, is not up to date or refused the change
     2  the command was used wrongly: no API key, an empty product name, (watch) no launch
-       date or one whose 28 days are already over, (extract,
+       date or one whose 28 days are already over, (history) no runs yet, (extract,
        comments) no run for the product yet, (topics, totals, report) nothing labelled
        yet, (report) no topics yet, or no usable DATABASE_URL
 Error messages are one line and never contain the API key.
@@ -59,7 +60,7 @@ from launch_radar.db import (
     upgrade,
 )
 from launch_radar.db.importer import DEFAULT_DATA_DIR, Importer, ImportResult
-from launch_radar.db.store import NoDatabaseError, OpenStore, Store, open_store
+from launch_radar.db.store import NoDatabaseError, OpenStore, RunInfo, Store, open_store
 from launch_radar.extract import (
     MAIN,
     ExtractSummary,
@@ -72,7 +73,7 @@ from launch_radar.extract import (
 )
 from launch_radar.llm import LLMError
 from launch_radar.logging_setup import setup_logging
-from launch_radar.quota import QuotaExceededError, QuotaTracker
+from launch_radar.quota import QuotaExceededError, QuotaTracker, quota_day_start
 from launch_radar.report import NoTopicsError, ReportResult, default_report_builder
 from launch_radar.topics import (
     OTHER,
@@ -142,8 +143,10 @@ class TopicMerging(Protocol):
 
 
 def default_collector(settings: Settings, store: Store) -> RunsCollection:
+    searches, units = store.quota_used_since(quota_day_start(datetime.now(UTC)))
+    quota = QuotaTracker(search_calls_before=searches, units_before=units)
     return Collector(
-        YouTubeClient(settings.youtube_api_key, QuotaTracker()),
+        YouTubeClient(settings.youtube_api_key, quota),
         YouTubeTranscriptProvider(),
         JsonCache(),
         store=store,
@@ -245,6 +248,10 @@ def build_parser() -> argparse.ArgumentParser:
         "report", help="write the report: a card per topic with numbers, reasons and links (LLM)"
     )
     report.add_argument("product", help='product name, e.g. "iPhone 17"')
+    history = commands.add_parser(
+        "history", help="list a product's collection runs, newest first, failed ones too"
+    )
+    history.add_argument("product", help='product name, e.g. "iPhone 17"')
     db = commands.add_parser("db", help="set up or check the PostgreSQL database")
     db.add_argument(
         "action",
@@ -368,6 +375,8 @@ def main(
         return EXIT_USAGE
     if args.command == "watch":
         return run_watch(args, product, settings, open_store, today(), out, err)
+    if args.command == "history":
+        return run_history(product, settings, open_store, out, err)
     if args.command == "extract":
         return run_extract(args, product, settings, make_runner, open_store, runs_dir, out, err)
     if args.command == "comments":
@@ -437,6 +446,31 @@ def run_watch(
         print(f"Watching    : {saved.name}", file=out)
         print(f"Window      : {_window_text(saved, today)}", file=out)
         print(f"Keywords    : {', '.join(saved.keywords) or 'none'}", file=out)
+        return EXIT_OK
+
+    return _with_store(settings, open_store, err, work)
+
+
+def _run_line(run: RunInfo) -> str:
+    started = run.started_at.astimezone().strftime("%Y-%m-%d %H:%M")
+    quota = f"{run.search_calls} searches, {run.units} units"
+    if run.status == "ok":
+        return f"{started}  ok      {run.videos} videos, {run.comments} comments, {quota}"
+    if run.status == "failed":
+        return f"{started}  failed  {run.error} ({quota})"
+    return f"{started}  not finished: still running, or it was killed (up to {quota})"
+
+
+def run_history(
+    product: str, settings: Settings, open_store: OpenStore, out: TextIO, err: TextIO
+) -> int:
+    def work(store: Store) -> int:
+        runs = store.load_history(product)
+        if not runs:
+            print(f'Error: no runs yet. Run: launch-radar collect "{product}"', file=err)
+            return EXIT_USAGE
+        for run in runs:
+            print(_run_line(run), file=out)
         return EXIT_OK
 
     return _with_store(settings, open_store, err, work)
