@@ -412,6 +412,34 @@ for later, one at a time and measured with this same answer key: let the form ho
 sentiments for one aspect (or a "mixed" note), and a prompt rule to list every drawback,
 even a small one.
 
+## Measuring again after the 30-day deletion (M4)
+
+The answer keys keep IDs and labels only. Their texts are deleted with the run files 30 days
+after fetching (NFR-07), so fetch them again before any new measurement:
+
+```
+python -m launch_radar.refresh      # about 6 YouTube quota units, no LLM call
+python -m launch_radar.evaluate     # finds the refreshed texts by itself (so does recheck)
+launch-radar extract "<product>" --run <file printed by refresh> --redo   # before videoscore
+```
+
+It writes one file per product in `data/eval/refresh/`, with the comments of `comments.csv`
+and `fresh_comments.csv` and the transcripts of the videos in `videos.csv`. The files are
+deleted after 30 days too, the next time `refresh`, `evaluate` or `recheck make` runs.
+
+Read the numbers it prints before trusting a new score:
+
+- **No longer on YouTube:** the comment was deleted or hidden. It is not scored, so the
+  sample is smaller than in the runs above.
+- **Changed text / maybe edited:** the comment was edited after it was labelled, so its label
+  is doubtful. The changed text is still scored. The IDs are in the file under `refresh`;
+  with more than a few, re-check those labels first. "Changed" needs the old run file, so it
+  only works within 30 days of labelling. After that the date of the last edit is used
+  ("maybe edited").
+
+After making or re-checking an answer key, update `FETCHED_FROM` and `LABELLED_BY` in
+`refresh.py`.
+
 ## Next steps
 
 1. ~~Blind re-check of the answer key~~: done (above).

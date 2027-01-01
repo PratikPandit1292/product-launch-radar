@@ -72,6 +72,23 @@ def run(tmp_path: Path, *argv: str, now: datetime = NOW) -> tuple[int, str, str]
     return code, out.getvalue(), err.getvalue()
 
 
+def test_make_reads_refreshed_files_when_the_runs_are_gone(tmp_path: Path) -> None:
+    setup(tmp_path)
+    source = next((tmp_path / "runs").glob("*/*.json"))
+    record = json.loads(source.read_text(encoding="utf-8"))
+    source.unlink()
+    code, _, err = run(tmp_path, "make")
+    assert code == 2 and "python -m launch_radar.refresh" in err
+    folder = tmp_path / "eval" / "refresh" / "phone-x"
+    folder.mkdir(parents=True)
+    for name, days in (("old", 31), ("new", 1)):
+        record["summary"]["started_at"] = (NOW - timedelta(days=days)).isoformat()
+        (folder / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")
+    code, _, _ = run(tmp_path, "make")
+    assert code == 0 and len(sheet_rows(tmp_path)) == len(KEY)
+    assert [p.name for p in folder.iterdir()] == ["new.json"]  # 30-day deletion (NFR-07)
+
+
 def sheet_rows(tmp_path: Path) -> list[dict[str, str]]:
     text = (tmp_path / "sheet" / "comments.csv").read_text(encoding="utf-8-sig")
     return list(csv.DictReader(io.StringIO(text)))

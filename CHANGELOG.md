@@ -8,6 +8,9 @@ Every pull request adds one line under **[Unreleased]**.
 ## [Unreleased]
 
 ### Added
+- `python -m launch_radar.refresh` fetches the answer keys' comments, videos and transcripts
+  again by ID, so accuracy can still be measured after the 30-day deletion; `evaluate` and
+  `recheck` read the refreshed files (NFR-07, NFR-10).
 - PostgreSQL foundation: 9 tables built by migration 0001, `launch-radar db upgrade` and
   `launch-radar db status`, and database tests on a real PostgreSQL in CI. The other commands
   still use JSON files (ADR-0003 accepted, M4 step 1).

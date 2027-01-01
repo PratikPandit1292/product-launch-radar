@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -113,6 +114,16 @@ class CommentsResult:
     video_id: str
     status: CommentsStatus
     comments: list[Comment] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class CommentLookup:
+    """Comments fetched again by ID. An ID in neither `comments` nor `failed` is one
+    YouTube no longer has (deleted or made private)."""
+
+    comments: list[Comment] = field(default_factory=list)
+    updated_at: dict[str, str] = field(default_factory=dict)  # comment ID -> last edit
+    failed: list[str] = field(default_factory=list)  # IDs whose request or answer failed
 
 
 def error_reason(response: httpx.Response) -> str | None:
@@ -242,3 +253,66 @@ class YouTubeClient:
             except (KeyError, TypeError, ValueError) as exc:
                 logger.warning("Skipping a comment on %s: unparseable (%r)", video_id, exc)
         return CommentsResult(video_id, "ok", comments)
+
+    def get_comments_by_id(self, video_of: Mapping[str, str]) -> CommentLookup:
+        """Fetch known comments again with comments.list, 50 IDs and 1 unit per request.
+
+        `video_of` maps each comment ID to its video ID. Only the text, likes and dates are
+        requested, never the author (D5). YouTube may leave out a deleted comment or answer
+        404 for the whole batch; then the batch is halved until only the missing ones are
+        left out. A server error or timeout marks that batch failed and the rest go on
+        (NFR-04). Other errors, such as an invalid API key, raise.
+        """
+        ids = list(video_of)
+        pending = [
+            ids[start : start + MAX_RESULTS_PER_PAGE]
+            for start in range(0, len(ids), MAX_RESULTS_PER_PAGE)
+        ]
+        found = CommentLookup()
+        while pending:
+            batch = pending.pop(0)
+            self._quota.charge("comments.list")
+            try:
+                response = self._get(
+                    "comments",
+                    {
+                        "part": "id,snippet",
+                        "id": ",".join(batch),
+                        "textFormat": "plainText",
+                        "fields": "items(id,snippet(textDisplay,likeCount,publishedAt,updatedAt))",
+                    },
+                )
+            except httpx.TransportError as exc:
+                logger.warning("%d comment(s) by ID failed: %r", len(batch), exc)
+                found.failed.extend(batch)
+                continue
+            if response.status_code == 404:
+                if len(batch) > 1:
+                    middle = len(batch) // 2
+                    pending[:0] = [batch[:middle], batch[middle:]]
+                continue
+            if response.is_server_error:
+                logger.warning(
+                    "%d comment(s) by ID failed: HTTP %d", len(batch), response.status_code
+                )
+                found.failed.extend(batch)
+                continue
+            response.raise_for_status()
+            for item in response.json().get("items", []):
+                try:
+                    snippet = item["snippet"]
+                    comment = Comment(
+                        comment_id=item["id"],
+                        video_id=video_of[item["id"]],
+                        text=snippet["textDisplay"],
+                        like_count=int(snippet.get("likeCount", 0)),
+                        published_at=snippet["publishedAt"],
+                    )
+                except (KeyError, TypeError, ValueError) as exc:
+                    logger.warning("Skipping a comment fetched by ID: unparseable (%r)", exc)
+                    if isinstance(item, dict) and str(item.get("id")) in video_of:
+                        found.failed.append(str(item["id"]))
+                    continue
+                found.comments.append(comment)
+                found.updated_at[comment.comment_id] = str(snippet.get("updatedAt") or "")
+        return found

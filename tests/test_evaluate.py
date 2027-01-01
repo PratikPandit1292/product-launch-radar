@@ -19,6 +19,7 @@ from launch_radar.evaluate import (
     load_gold,
     main,
     nfr10,
+    purge_old_refreshes,
     render_mistakes,
     render_report,
     score,
@@ -228,6 +229,44 @@ def test_find_texts_uses_newest_run_then_older_ones(tmp_path: Path) -> None:
     assert [i.text for i in found] == ["new text for a"] and missing == []
 
 
+def test_find_texts_reads_refreshed_files_without_dropping_any(tmp_path: Path) -> None:
+    same = "this is the very same long message pasted here again and again"
+    texts = {"a": same, "b": same, "c": "отличный телефон", "d": "ok &amp; fine"}
+    runs, refreshed = tmp_path / "runs", tmp_path / "refresh"
+    write_run(runs, "phone-x", "2027-02-01T00-00-00Z.json", texts)
+    key = [gold(cid, "neutral") for cid in texts]
+    # As a run file, one copy is merged away and the third language is dropped.
+    assert [g.comment_id for g in find_texts(key, runs)[1]] == ["b", "c"]
+    write_run(refreshed, "phone-x", "2027-01-01T00-00-00Z.json", texts)
+    found, missing = find_texts(key, runs, refreshed)
+    assert missing == []
+    assert [i.text for i in found] == [same, same, "отличный телефон", "ok & fine"]
+
+
+def test_find_texts_takes_the_newest_file_of_either_folder(tmp_path: Path) -> None:
+    runs, refreshed = tmp_path / "runs", tmp_path / "refresh"
+    write_run(runs, "phone-x", "2026-12-20T00-00-00Z.json", {"a": "one", "b": "one"})
+    write_run(refreshed, "phone-x", "2027-01-05T00-00-00Z.json", {"a": "two", "b": "two"})
+    write_run(runs, "phone-x", "2027-01-09T00-00-00Z.json", {"a": "three"})
+    (refreshed / "phone-x" / "2027-01-10T00-00-00Z.json").write_text("{}", encoding="utf-8")
+    found, _ = find_texts([gold("a", "neutral"), gold("b", "neutral")], runs, refreshed)
+    assert [i.text for i in found] == ["three", "two"]
+
+
+def test_purge_old_refreshes(tmp_path: Path) -> None:
+    folder = tmp_path / "phone-x"
+    folder.mkdir()
+    for name, started in {"old": "2026-11-26T09:00:00+00:00", "kept": "2026-11-28T00:00:00+00:00",
+                          "no-zone": "2026-12-20T00:00:00"}.items():
+        (folder / f"{name}.json").write_text(
+            json.dumps({"summary": {"started_at": started}}), encoding="utf-8")
+    (folder / "broken.json").write_text("{", encoding="utf-8")
+    (folder / "half.json.tmp").write_text("{}", encoding="utf-8")
+    assert purge_old_refreshes(tmp_path, NOW) == 4
+    assert [p.name for p in folder.iterdir()] == ["kept.json"]
+    assert purge_old_refreshes(tmp_path / "nothing", NOW) == 0
+
+
 # --- asking a candidate ------------------------------------------------------------
 
 
@@ -368,6 +407,19 @@ def test_main_only_one_provider_and_its_key(tmp_path: Path) -> None:
     assert "--- backup: groq openai/gpt-oss-120b, reasoning low, prompt c1 ---" in lines
 
 
+def test_main_scores_from_refreshed_files_when_the_runs_are_gone(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    run_main(tmp_path, "--only", "main")
+    for path in runs.glob("*/*.json"):
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["summary"]["started_at"] = NOW.isoformat()
+        folder = tmp_path / "eval" / "refresh" / path.parent.name
+        folder.mkdir(parents=True)
+        (folder / path.name).write_text(json.dumps(record), encoding="utf-8")
+    code, lines = run_main(tmp_path, "--only", "main", "--runs", str(tmp_path / "empty"))
+    assert code == 0 and "Answer key: 4 comments (1 skip), 3 to score" in lines
+
+
 def test_main_usage_errors(tmp_path: Path) -> None:
     code, lines = run_main(tmp_path, settings=Settings(groq_api_key="q"))
     assert code == 2 and lines == ["Missing in .env: GEMINI_API_KEY (or use --only)"]
@@ -375,6 +427,7 @@ def test_main_usage_errors(tmp_path: Path) -> None:
     assert code == 2 and lines[0].startswith("Error: no answer key")
     code, lines = run_main(tmp_path, "--runs", str(tmp_path / "empty"))
     assert code == 2 and lines[-1].startswith("Error: none of the answer key's comments")
+    assert lines[-1].endswith("python -m launch_radar.refresh")
     assert "Note: 3 comment(s) not found" in lines[-2]
     code, lines = run_main(tmp_path, "--batch-size", "0")
     assert code == 2
