@@ -328,7 +328,8 @@ class Store:
             self._upsert_extractions(db, [{
                 "product_id": product_id, "source_type": "video", "source_id": video_id,
                 "video_id": video_id, "status": str(record["status"]),
-                "overall_sentiment": str(combined["overall_sentiment"]),
+                # "" when no piece could be analysed, so there is no verdict
+                "overall_sentiment": str(combined["overall_sentiment"] or ""),
                 "aspects": list(combined["aspects"]), "claims": list(combined["claims"]),
                 "red_flags": list(combined["red_flags"]),
                 "model": ", ".join(sorted({str(p["model"]) for p in pieces if p["model"]})),
@@ -446,7 +447,7 @@ class Store:
             "prompt_version": row.prompt_version, "created_at": _iso(row.created_at),
             "status": row.status, "published_at": _youtube_time(row.published_at),
             "sponsor_group": row.sponsor_group,
-            "combined": {"overall_sentiment": row.overall_sentiment, "aspects": row.aspects,
+            "combined": {"overall_sentiment": row.overall_sentiment or None, "aspects": row.aspects,
                          "claims": row.claims, "red_flags": row.red_flags},
             "pieces": row.details.get("pieces", []),
         }

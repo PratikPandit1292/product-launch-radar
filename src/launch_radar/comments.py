@@ -1,32 +1,38 @@
 """M3 step 3: the LLM labels every comment (FR-14).
 
-For each video of the newest run file: take its comments as `preprocess.prepare_run()`
-leaves them (English and Hindi only, copy-paste spam removed), split them into batches of
-up to 50, have the LLM label each numbered comment (sentiment, up to 3 topics, an optional
-red flag), and save `data/extractions/<product>/<video_id>.comments.json`.
+For each video of a run: take its comments as `preprocess.prepare_run()` leaves them
+(English and Hindi only, copy-paste spam removed), split them into batches of up to 50, have
+the LLM label each numbered comment (sentiment, up to 3 topics, an optional red flag), and
+save the labels.
 
+- Since M4 step 2 (ADR-0003) the run comes from PostgreSQL (or from a run file) and labels go
+  to PostgreSQL, which also decides what is already done. Each video is saved there first,
+  then copied to `data/extractions/<product>/<video_id>.comments.json`, because topics, totals
+  and the report still read those files. A database error stops the run; finished videos stay
+  saved.
 - No evidence quote is asked for: the comment itself is the evidence, and reports link to
   it (FR-22).
 - Comments already labelled with the current comment prompt are skipped one by one, so a
-  later run with new comments only sends the new ones (idempotent).
+  later run with new comments only sends the new ones (idempotent). Only new labels are
+  saved to the database, so older ones keep their real date for the 30-day deletion.
 - Providers and failover follow ADR-0004 (`llm.Failover`); one failed batch is logged and
   never stops the run (NFR-04).
-- Saved files hold comment text, so they are purged after 30 days like the others (NFR-07).
+- The JSON copies hold comment text, so they are purged after 30 days like the others, and
+  so are the database rows (NFR-07).
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import random
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from launch_radar import prompts
 from launch_radar.collector import slugify
@@ -39,6 +45,8 @@ from launch_radar.extract import (
     available_providers,
     make_client,
     purge_old_extractions,
+    read_run_file,
+    run_parts,
     write_json,
 )
 from launch_radar.extraction import (
@@ -124,28 +132,31 @@ class CommentClassifier:
         return ClassifyOutcome(list(batch.items), replies)
 
 
-# --- reading a run file ------------------------------------------------------------
+# --- reading a run -----------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class RunComments:
     product: str
-    run_path: Path
+    run_path: Path  # may not exist when the run came from the database
     by_video: dict[str, list[PreparedComment]]  # run order
     titles: dict[str, str]
     prep_counts: dict[str, int]
 
 
 def load_run_comments(path: Path) -> RunComments:
-    """The prepared comments of one run file, per video. Raises `ValueError` if the file is
-    not a readable run file."""
-    try:
-        run = json.loads(path.read_text(encoding="utf-8"))
-        product = str(run["summary"]["product"])
-        records = list(run["videos"])
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise ValueError(f"not a readable run file: {path} ({type(exc).__name__})") from None
-    prepared = prepare_run(run)
+    """`run_comments_from_record` for a run file. Raises `ValueError` if it is not readable."""
+    return run_comments_from_record(read_run_file(path), path)
+
+
+def run_comments_from_record(record: dict[str, Any], run_path: Path) -> RunComments:
+    """The prepared comments of one run, per video.
+
+    `record` has the run file's shape (`Store.load_run` returns it too). Raises `ValueError`
+    if it is not a run.
+    """
+    product, records = run_parts(record, run_path)
+    prepared = prepare_run(record)
     by_video: dict[str, list[PreparedComment]] = {}
     for comment in prepared.comments:
         by_video.setdefault(comment.video_id, []).append(comment)
@@ -155,7 +166,7 @@ def load_run_comments(path: Path) -> RunComments:
         )
         for r in records
     }
-    return RunComments(product, path, by_video, titles, prepared.counts)
+    return RunComments(product, run_path, by_video, titles, prepared.counts)
 
 
 # --- batches and saved rows --------------------------------------------------------
@@ -202,20 +213,35 @@ def comment_row(
     }
 
 
-def load_done(path: Path) -> dict[str, dict[str, Any]]:
+def finished_comments(extractions: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Rows already labelled with the current comment prompt, by comment ID."""
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-        if record["prompt_version"] != prompts.COMMENT_PROMPT_VERSION:
-            return {}
-        return {
-            str(row["comment_id"]): row for row in record["comments"] if row["status"] == "ok"
-        }
-    except (OSError, ValueError, KeyError, TypeError):
-        return {}
+    return {
+        str(row["comment_id"]): row
+        for record in extractions
+        if record["source_type"] == "comments"
+        for row in record["comments"]
+        if row["status"] == "ok" and row["prompt_version"] == prompts.COMMENT_PROMPT_VERSION
+    }
+
+
+def done_row(row: dict[str, Any], comment: PreparedComment) -> dict[str, Any]:
+    """A row from the database in the JSON copy's shape. The text comes from the run, because
+    the database has none for a comment it does not hold (an old `--run` file, or purged)."""
+    kept = {name: value for name, value in row.items() if name != "prompt_version"}
+    return {**kept, "text": comment.text}
 
 
 # --- one run -----------------------------------------------------------------------
+
+
+class CommentStore(Protocol):
+    """The part of `db.store.Store` a comment run uses."""
+
+    def load_extractions(self, product: str) -> list[dict[str, Any]]: ...
+
+    def save_comment_labels(self, record: dict[str, Any]) -> int: ...
+
+    def purge(self, now: datetime) -> dict[str, int]: ...
 
 
 @dataclass(frozen=True)
@@ -235,6 +261,7 @@ class CommentRunner:
         self,
         classifiers: Sequence[tuple[str, CommentClassifier]],
         *,
+        store: CommentStore,
         out_dir: Path = DEFAULT_EXTRACTIONS_DIR,
         batch_size: int = BATCH_SIZE,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -242,6 +269,7 @@ class CommentRunner:
         progress: Callable[[str], None] = lambda line: None,
     ) -> None:
         self._failover = Failover(classifiers)
+        self._store = store
         self._out_dir = out_dir
         self._batch_size = batch_size
         self._clock = clock
@@ -255,7 +283,12 @@ class CommentRunner:
         counts: Counter[str] = Counter(
             {f"prep_{k}": v for k, v in source.prep_counts.items()}
         )
-        counts["files_purged"] = purge_old_extractions(self._out_dir, self._clock())
+        now = self._clock()
+        counts["files_purged"] = purge_old_extractions(self._out_dir, now)
+        counts["db_rows_purged"] = sum(self._store.purge(now).values())
+        labelled = (
+            {} if redo else finished_comments(self._store.load_extractions(source.product))
+        )
         folder = self._out_dir / slugify(source.product)
         by_model: Counter[str] = Counter()
         failed: list[str] = []
@@ -270,8 +303,11 @@ class CommentRunner:
             if stopped:
                 counts["videos_not_done"] += 1
                 continue
-            path = folder / f"{video_id}{FILE_SUFFIX}"
-            done = {} if redo else load_done(path)
+            done = {
+                c.comment_id: done_row(labelled[c.comment_id], c)
+                for c in comments
+                if c.comment_id in labelled
+            }
             todo = [c for c in comments if c.comment_id not in done]
             counts["comments_already_done"] += len(comments) - len(todo)
             if not todo:
@@ -315,7 +351,9 @@ class CommentRunner:
                 self._progress(f"{label}: not done ({stopped})")
                 continue
             status = "ok" if ok == len(rows) else ("partial" if ok else "failed")
-            write_json(path, self._record(source, video_id, rows, status))
+            record = self._record(source, video_id, rows, status)
+            self._store.save_comment_labels({**record, "comments": list(new_rows.values())})
+            write_json(folder / f"{video_id}{FILE_SUFFIX}", record)
             counts[f"videos_{status}"] += 1
             counts["comments_sent"] += len(todo)
             counts["comments_ok"] += new_ok
@@ -369,10 +407,10 @@ class CommentRunner:
 
 
 def default_comment_runner(
-    settings: Settings, progress: Callable[[str], None]
+    settings: Settings, progress: Callable[[str], None], store: CommentStore
 ) -> CommentRunner:
     classifiers = [
         (choice.provider, CommentClassifier(make_client(choice, settings)))
         for choice in available_providers(settings, COMMENT_PROVIDERS)
     ]
-    return CommentRunner(classifiers, progress=progress)
+    return CommentRunner(classifiers, store=store, progress=progress)
