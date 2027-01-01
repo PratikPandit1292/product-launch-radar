@@ -1,8 +1,14 @@
-"""Collect a full dataset for one product and write it as a run file (M1).
+"""Collect a full dataset for one product, write it as a run file (M1) and save it to
+PostgreSQL (ADR-0003, M4).
 
 Steps: clean up old data, check quota, search, details, comments, transcripts, grade
-each video, then write `data/runs/<product>/<timestamp>.json`. One failing video never
-stops the run (FR-07, NFR-04): it gets a status and a lower data_quality grade.
+each video, write `data/runs/<product>/<timestamp>.json`, then save the same record to the
+database. One failing video never stops the run (FR-07, NFR-04): it gets a status and a
+lower data_quality grade.
+
+The clean-up uses the database before any quota is spent, so a run stops for free when the
+database is down. The run file is written first, so if only the database save fails, what was
+collected is kept and `launch-radar db import` can copy it in later.
 """
 
 from __future__ import annotations
@@ -16,9 +22,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from launch_radar.cache import RETENTION_DAYS, JsonCache
+from launch_radar.db.store import FetchTimes
 from launch_radar.naming import slugify as slugify  # re-exported for the other steps
 from launch_radar.search import MAX_VIDEOS, build_queries, collect_videos
 from launch_radar.transcripts import TranscriptProvider, TranscriptResult
@@ -64,6 +71,14 @@ class RunResult:
     path: Path
 
 
+class RunStore(Protocol):
+    """What the collector needs from the database store, so tests can pass a fake one."""
+
+    def save_run(self, record: dict[str, Any], fetched: FetchTimes) -> None: ...
+
+    def purge(self, now: datetime) -> dict[str, int]: ...
+
+
 def grade(comments: CommentsResult, transcript: TranscriptResult) -> DataQuality:
     """full = comments and transcript, partial = one of them, metadata_only = neither."""
     have_comments = comments.status == "ok"
@@ -88,6 +103,8 @@ class Collector:
         sleep: Callable[[float], None] = time.sleep,
         timer: Callable[[], float] = time.perf_counter,
         pause_s: float = TRANSCRIPT_PAUSE_S,
+        *,
+        store: RunStore,
     ) -> None:
         self._client = client
         self._transcripts = transcripts
@@ -97,12 +114,16 @@ class Collector:
         self._sleep = sleep
         self._timer = timer
         self._pause_s = pause_s
+        self._store = store
 
     def collect(self, product_name: str, keywords: Iterable[str] = ()) -> RunResult:
         keywords = list(keywords)
         started_at = self._clock()
         stage_seconds: dict[str, float] = {}
         counts: Counter[str] = Counter()
+        # When parts from the cache were really fetched, for the 30-day deletion (NFR-07).
+        # Parts fetched by this run are left out: the store uses the run's start for them.
+        fetched: dict[tuple[str, str], datetime] = {}
 
         def stage(name: str, began: float) -> None:
             stage_seconds[name] = round(self._timer() - began, 3)
@@ -110,6 +131,7 @@ class Collector:
         began = self._timer()
         self._cache.purge_older_than(RETENTION_DAYS)
         counts["run_files_purged"] = self.purge_old_runs(RETENTION_DAYS)
+        counts["db_rows_purged"] = sum(self._store.purge(self._clock()).values())
         stage("cleanup", began)
 
         # NFR-03: refuse to start unless the worst case fits (all searches, details, comments).
@@ -132,11 +154,11 @@ class Collector:
         stage("details", began)
 
         began = self._timer()
-        comments = {item.video_id: self._comments_for(item, counts) for item in details}
+        comments = {item.video_id: self._comments_for(item, counts, fetched) for item in details}
         stage("comments", began)
 
         began = self._timer()
-        transcripts = self._transcripts_for([item.video_id for item in details], counts)
+        transcripts = self._transcripts_for([item.video_id for item in details], counts, fetched)
         stage("transcripts", began)
 
         videos = [
@@ -165,7 +187,12 @@ class Collector:
             counts=dict(sorted(counts.items())),
             quota={"search_calls_used": quota.search_calls_used, "units_used": quota.units_used},
         )
-        path = self._write_run(product_name, started_at, summary, videos)
+        record: dict[str, Any] = {
+            "schema": RUN_SCHEMA_VERSION,
+            "summary": asdict(summary),
+            "videos": [asdict(video) for video in videos],
+        }
+        path = self._write_run(product_name, started_at, record)
         logger.info(
             "Run for %r: %d videos (%d full, %d partial, %d metadata only) -> %s",
             product_name,
@@ -176,14 +203,22 @@ class Collector:
             path,
         )
         quota.log_summary()
+        # Last, so a failure here loses neither the run file nor the log lines above.
+        self._store.save_run(record, fetched)
         return RunResult(summary, videos, path)
 
     # --- steps -------------------------------------------------------------
 
-    def _comments_for(self, details: VideoDetails, counts: Counter[str]) -> CommentsResult:
+    def _comments_for(
+        self,
+        details: VideoDetails,
+        counts: Counter[str],
+        fetched: dict[tuple[str, str], datetime],
+    ) -> CommentsResult:
         cached = self._cache.load_comments(details.video_id)
         if cached is not None:
             counts["comments_from_cache"] += 1
+            fetched["comments", details.video_id] = cached.fetched_at
             return cached.value
         if details.comment_count == 0:
             # Nothing to fetch. Not cached, so new comments are picked up next run.
@@ -194,7 +229,10 @@ class Collector:
         return result
 
     def _transcripts_for(
-        self, video_ids: list[str], counts: Counter[str]
+        self,
+        video_ids: list[str],
+        counts: Counter[str],
+        fetched: dict[tuple[str, str], datetime],
     ) -> dict[str, TranscriptResult]:
         results: dict[str, TranscriptResult] = {}
         blocks_in_a_row = 0
@@ -203,6 +241,7 @@ class Collector:
             cached = self._cache.load_transcript(video_id)
             if cached is not None:
                 counts["transcripts_from_cache"] += 1
+                fetched["transcript", video_id] = cached.fetched_at
                 results[video_id] = cached.value
                 continue
             if blocks_in_a_row >= MAX_CONSECUTIVE_BLOCKS:
@@ -225,22 +264,11 @@ class Collector:
 
     # --- run files ---------------------------------------------------------
 
-    def _write_run(
-        self,
-        product_name: str,
-        started_at: datetime,
-        summary: RunSummary,
-        videos: list[VideoRecord],
-    ) -> Path:
+    def _write_run(self, product_name: str, started_at: datetime, record: dict[str, Any]) -> Path:
         folder = self._runs_dir / slugify(product_name)
         folder.mkdir(parents=True, exist_ok=True)
         stamp = started_at.astimezone(UTC).strftime("%Y-%m-%dT%H-%M-%SZ")
         path = folder / f"{stamp}.json"
-        record: dict[str, Any] = {
-            "schema": RUN_SCHEMA_VERSION,
-            "summary": asdict(summary),
-            "videos": [asdict(video) for video in videos],
-        }
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
