@@ -14,15 +14,19 @@ Every pull request adds one line under **[Unreleased]**.
 - `launch-radar db import`: copies the saved JSON files (runs, analyses, comment labels, topics,
   report cards) into the database through the new `db/store.py`, with their original dates so
   the 30-day deletion stays right; migration 0002 (M4 step 2, part 1).
+- `launch-radar topics "iPhone 17" --move NAME TOPIC` corrects the topic mapping without an LLM
+  call, now that it is no longer a file to edit (ADR-0006).
 
 ### Changed
 - `launch-radar collect` also saves each run to the database, so it now needs `DATABASE_URL`.
   The database is checked before any quota is spent. Run files are still written, for the
   evaluation tools (M4 step 2, part 2).
 - `launch-radar extract` and `launch-radar comments` read the newest run from the database, save
-  their results there and use it to skip finished work. They still write the JSON files, which
-  topics, totals and the report read until part 4. `--run` still takes a run file
+  their results there and use it to skip finished work. `--run` still takes a run file
   (M4 step 2, part 3).
+- `launch-radar topics`, `totals` and `report`, and the video scoring, read from the database
+  and save to it, so they now need `DATABASE_URL`. No command writes JSON copies of its results
+  any more; old ones are still deleted after 30 days (M4 step 2, part 4).
 
 ### Fixed
 - Run files no longer keep reused comments and transcripts past 30 days: they record when each

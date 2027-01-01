@@ -5,21 +5,23 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import Engine
 
 from launch_radar.config import Settings
+from launch_radar.db.store import Store
 from launch_radar.extraction import ExtractionFormatError, parse_json_form
 from launch_radar.llm import LLMReply, LLMRequestError, ProviderExhaustedError, Turn
 from launch_radar.prompts import SUMMARY_PROMPT_VERSION
 from launch_radar.report import (
-    CARDS_FILE,
     MAX_POINTS,
     REPORT_PROVIDERS,
     Card,
     CardAnswer,
     CardWriter,
-    NoTopicsFileError,
+    NoTopicsError,
     Point,
     ReportBuilder,
+    ReportStore,
     Source,
     build_sample,
     check_points,
@@ -36,7 +38,9 @@ from launch_radar.report import (
 )
 from launch_radar.topics import TopicMap
 from launch_radar.totals import NothingToCountError, Totals
+from memory_store import MemoryStore
 
+PRODUCT = "Phone X"
 NOW = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
 SLUG = "phone-x"
 
@@ -56,34 +60,6 @@ def a_topic_map() -> TopicMap:
                     "2026-12-30T09:00:00+00:00")
 
 
-class Data:
-    def __init__(self, root: Path) -> None:
-        self.root = root
-        self.extractions = root / "extractions"
-        self.folder = self.extractions / SLUG
-        self.folder.mkdir(parents=True)
-
-    def comments(self, video_id: str, rows: list[dict[str, Any]]) -> None:
-        record = {"video_id": video_id, "run_file": "", "comments": rows}
-        (self.folder / f"{video_id}.comments.json").write_text(json.dumps(record),
-                                                                encoding="utf-8")
-
-    def video(self, video_id: str, aspects: list[tuple[str, str, str]], *,
-              status: str = "ok", red_flags: list[dict[str, str]] | None = None) -> None:
-        record = {"video_id": video_id, "language": "en", "status": status, "run_file": "",
-                  "combined": {"overall_sentiment": "positive", "claims": [],
-                               "aspects": [{"name": n, "sentiment": s, "evidence": e}
-                                           for n, s, e in aspects],
-                               "red_flags": red_flags or []}}
-        (self.folder / f"{video_id}.json").write_text(json.dumps(record), encoding="utf-8")
-
-    def topics(self) -> None:
-        folder = self.root / "topics"
-        folder.mkdir(exist_ok=True)
-        (folder / f"{SLUG}.json").write_text(json.dumps(a_topic_map().to_record()),
-                                             encoding="utf-8")
-
-
 def row(cid: str, sentiment: str, aspects: list[tuple[str, str]], *, likes: int = 0,
         status: str = "ok", red_flag: str | None = None, text: str = "") -> dict[str, Any]:
     return {"comment_id": cid, "text": text or f"comment {cid}", "language": "en",
@@ -92,43 +68,60 @@ def row(cid: str, sentiment: str, aspects: list[tuple[str, str]], *, likes: int 
             "aspects": [{"name": n, "sentiment": s} for n, s in aspects]}
 
 
+def add_video(store: MemoryStore, video_id: str, aspects: list[tuple[str, str, str]], *,
+              status: str = "ok", red_flags: list[dict[str, str]] | None = None) -> None:
+    store.add_video(PRODUCT, video_id,
+                    [{"name": n, "sentiment": s, "evidence": e} for n, s, e in aspects],
+                    status=status, red_flags=red_flags or [])
+
+
 @pytest.fixture
-def data(tmp_path: Path) -> Data:
-    d = Data(tmp_path)
-    d.comments("v1", [
+def store() -> MemoryStore:
+    s = MemoryStore()
+    s.add_comments(PRODUCT, "v1", [
         row("c1", "negative", [("camera", "negative"), ("photos", "positive")], likes=5),
         row("c2", "positive", [("battery", "positive"), ("overall", "positive")]),
-        row("c3", "neutral", [("sunroof", "neutral")]),  # not in the topics file
+        row("c3", "neutral", [("sunroof", "neutral")]),  # has no standard topic
         row("c4", "negative", [("camera", "negative")], status="failed"),
         row("c5", "negative", [], red_flag="defect", text="it broke"),
     ])
-    d.video("v2", [("camera", "positive", "the camera is great"),
-                   ("photos", "positive", "the camera is great"),
-                   ("battery", "negative", "battery dies by noon")],
-            red_flags=[{"type": "safety", "evidence": "it got very hot"}])
-    d.video("v3", [("camera", "positive", "ignored")], status="failed")
-    return d
+    add_video(s, "v2", [("camera", "positive", "the camera is great"),
+                        ("photos", "positive", "the camera is great"),
+                        ("battery", "negative", "battery dies by noon")],
+              red_flags=[{"type": "safety", "evidence": "it got very hot"}])
+    add_video(s, "v3", [("camera", "positive", "ignored")], status="failed")
+    return s
 
 
-def test_load_evidence_groups_sources_by_topic(data: Data) -> None:
-    evidence = load_evidence("Phone X", a_topic_map(), data.extractions)
+@pytest.fixture
+def grouped_store(store: MemoryStore) -> MemoryStore:
+    """The same product, with its topics saved."""
+    store.save_topic_map(a_topic_map().to_record())
+    return store
+
+
+def test_load_evidence_groups_sources_by_topic(store: MemoryStore) -> None:
+    evidence = load_evidence(store.load_extractions(PRODUCT), a_topic_map())
     camera = evidence.by_topic["camera"]
     assert [(s.kind, s.item_id, s.sentiment) for s in camera] == [
-        ("comment", "c1", "negative"),  # camera and photos: one source, first feeling
         ("video", "v2", "positive"),  # the same quote twice in one video: once
+        ("comment", "c1", "negative"),  # camera and photos: one source, first feeling
     ]
-    assert camera[0].likes == 5
-    assert [s.item_id for s in evidence.by_topic["battery"]] == ["c2", "v2"]
+    assert camera[1].likes == 5
+    assert [s.item_id for s in evidence.by_topic["battery"]] == ["v2", "c2"]
     assert set(evidence.by_topic) == {"camera", "battery"}  # no "other", no unknown names
     assert [(f.kind, f.type, f.text) for f in evidence.red_flags] == [
-        ("comment", "defect", "it broke"), ("video", "safety", "it got very hot")]
-    assert evidence.skipped_files == 0
+        ("video", "safety", "it got very hot"), ("comment", "defect", "it broke")]
 
 
-def test_unreadable_files_are_skipped(data: Data) -> None:
-    (data.folder / "bad.json").write_text("{", encoding="utf-8")
-    assert load_evidence("Phone X", a_topic_map(), data.extractions).skipped_files == 1
-    assert load_evidence("Nobody", a_topic_map(), data.extractions).by_topic == {}
+def test_a_comment_without_its_text_is_not_evidence() -> None:
+    store = MemoryStore()  # the text was deleted after 30 days, the label was not
+    gone = row("c1", "negative", [("camera", "negative")], red_flag="defect") | {"text": ""}
+    store.add_comments(PRODUCT, "v1", [gone, row("c2", "positive", [("camera", "positive")])])
+    evidence = load_evidence(store.load_extractions(PRODUCT), a_topic_map())
+    assert [s.item_id for s in evidence.by_topic["camera"]] == ["c2"]
+    assert evidence.red_flags == []
+    assert load_evidence([], a_topic_map()).by_topic == {}
 
 
 def test_links_open_the_comment_or_the_video() -> None:
@@ -273,15 +266,12 @@ def a_card(topic: str = "camera", mark: str = "abc") -> Card:
     return Card(topic, checked, 2, 5, 1, "gemini:m", "s1", mark, NOW.isoformat())
 
 
-def test_card_round_trip_and_bad_files(tmp_path: Path) -> None:
-    card = a_card()
+def test_card_round_trip_and_loading() -> None:
+    card, store = a_card(), MemoryStore()
     assert Card.from_record(card.to_record()) == card
-    path = tmp_path / CARDS_FILE
-    assert load_cards(path) == {}
-    path.write_text(json.dumps({"cards": [card.to_record()]}), encoding="utf-8")
-    assert load_cards(path) == {"camera": card}
-    path.write_text("{", encoding="utf-8")
-    assert load_cards(path) == {}
+    assert load_cards(store, PRODUCT) == {}
+    store.save_cards(PRODUCT, [card.to_record()])
+    assert load_cards(store, PRODUCT) == {"camera": card}
 
 
 def test_purge_old_reports(tmp_path: Path) -> None:
@@ -324,7 +314,7 @@ def test_headline_is_built_from_the_counts() -> None:
                                                                      90, 0, 0)],
         "overall_scores": [score(None, "comment", 10, 20, 10), score(None, "video", 3, 0, 1)],
     }
-    lines = headline(Totals("Phone X", Path("t.json"), record))
+    lines = headline(Totals("Phone X", record))
     assert lines == [
         "- Most discussed: camera (30), battery (25), price (2)",
         "- Most criticised (20+ opinions): camera 50% negative, battery 0% negative",
@@ -350,7 +340,7 @@ def test_paid_vs_organic_splits_reviews_and_comments_by_group() -> None:
             grouped("comment", "organic", 0, 0, 0),
         ],
     }
-    lines = paid_vs_organic(Totals("Phone X", Path("t.json"), record))
+    lines = paid_vs_organic(Totals("Phone X", record))
     assert lines[:2] == ["## Paid vs organic reviews", ""]
     assert "2 videos found to be sponsored." in lines[2]
     assert ("| Sponsored | 2: 100% positive · 0% neutral · 0% negative (few) | "
@@ -368,7 +358,7 @@ def test_paid_vs_organic_shows_unknown_and_none() -> None:
         "overall_scores": [grouped("video", "sponsored", 0, 1, 0),
                            grouped("comment", "unknown", 1, 0, 0)],
     }
-    lines = paid_vs_organic(Totals("Phone X", Path("t.json"), record))
+    lines = paid_vs_organic(Totals("Phone X", record))
     assert "1 video found to be sponsored." in lines[2]
     assert "| Organic | none | none |" in lines
     assert "| Unknown | none | 1: 100% positive · 0% neutral · 0% negative (few) |" in lines
@@ -377,7 +367,7 @@ def test_paid_vs_organic_shows_unknown_and_none() -> None:
 def test_paid_vs_organic_explains_when_nothing_is_sponsored() -> None:
     record = {"based_on": {"sponsored_videos": 0}, "aspect_scores": [],
               "overall_scores": [grouped("video", "organic", 3, 0, 0)]}
-    lines = paid_vs_organic(Totals("Phone X", Path("t.json"), record))
+    lines = paid_vs_organic(Totals("Phone X", record))
     assert lines[2].startswith("No video was found to be sponsored")
     assert not any(line.startswith("|") for line in lines)
     assert any("not disclosed" in line for line in lines)
@@ -419,21 +409,19 @@ class FakeLLM:
         return LLMReply(json.dumps(item), self.name, self.model, 100, 50, 0.3)
 
 
-def builder(data: Data, *clients: FakeLLM, lines: list[str] | None = None) -> ReportBuilder:
+def builder(store: ReportStore, folder: Path, *clients: FakeLLM,
+            lines: list[str] | None = None) -> ReportBuilder:
     writers = [(c.name, CardWriter(c, sleep=lambda s: None, jitter=lambda: 0.0))
                for c in clients]
-    return ReportBuilder(writers, extractions_dir=data.extractions,
-                         topics_dir=data.root / "topics", totals_dir=data.root / "totals",
-                         reports_dir=data.root / "reports", clock=lambda: NOW,
+    return ReportBuilder(writers, store=store, reports_dir=folder, clock=lambda: NOW,
                          progress=(lines.append if lines is not None else lambda line: None))
 
 
-def test_report_writes_cards_and_markdown(data: Data) -> None:
-    data.topics()
+def test_report_writes_cards_and_markdown(grouped_store: MemoryStore, tmp_path: Path) -> None:
     llm = FakeLLM("gemini")
     lines: list[str] = []
 
-    result = builder(data, llm, lines=lines).run("Phone X")
+    result = builder(grouped_store, tmp_path, llm, lines=lines).run("Phone X")
 
     assert (result.cards_new, result.cards_reused, result.failed) == (
         ["camera", "battery"], [], {})
@@ -443,7 +431,7 @@ def test_report_writes_cards_and_markdown(data: Data) -> None:
     assert "Topic: camera" in sent and "C1. comment c1" in sent
     assert "R1. the camera is great" in sent
     report = result.path.read_text(encoding="utf-8")
-    assert result.path == data.root / "reports" / SLUG / "2026-12-30.md"
+    assert result.path == tmp_path / SLUG / "2026-12-30.md"
     assert report.startswith("# Phone X: launch reception report")
     assert "## Camera" in report and "## Battery" in report and "## Other" not in report
     assert "**2 opinions** · 50% positive · 0% neutral · 50% negative" in report
@@ -452,65 +440,94 @@ def test_report_writes_cards_and_markdown(data: Data) -> None:
     assert "*Based on 1 of 1 comments and 1 reviewer quotes." in report
     assert "1 defect, 1 safety. Examples:" in report
     assert report.index("- safety:") < report.index("- defect:")  # safety first
-    saved = json.loads((data.root / "reports" / SLUG / CARDS_FILE).read_text(
-        encoding="utf-8"))
-    assert [c["topic"] for c in saved["cards"]] == ["camera", "battery"]
-    assert saved["cards"][0]["prompt_version"] == SUMMARY_PROMPT_VERSION
+    saved = grouped_store.cards[PRODUCT]
+    assert [c["topic"] for c in saved] == ["camera", "battery"]
+    assert saved[0]["prompt_version"] == SUMMARY_PROMPT_VERSION
+    assert [f.name for f in result.path.parent.iterdir()] == ["2026-12-30.md"]  # no JSON copy
+    assert grouped_store.purged_at == [NOW]
 
 
-def test_unchanged_topics_are_not_sent_again(data: Data) -> None:
-    data.topics()
-    builder(data, FakeLLM("gemini")).run("Phone X")
-    data.comments("v4", [row("c9", "negative", [("battery", "negative")])])
+def test_unchanged_topics_are_not_sent_again(grouped_store: MemoryStore, tmp_path: Path) -> None:
+    builder(grouped_store, tmp_path, FakeLLM("gemini")).run("Phone X")
+    more = [row("c9", "negative", [("battery", "negative")])]
+    grouped_store.add_comments(PRODUCT, "v4", more)
     llm = FakeLLM("gemini")
     lines: list[str] = []
-    result = builder(data, llm, lines=lines).run("Phone X")
+    result = builder(grouped_store, tmp_path, llm, lines=lines).run("Phone X")
     assert (result.cards_new, result.cards_reused) == (["battery"], ["camera"])
     assert len(llm.calls) == 1
     assert lines == ["[1/2] battery: new card (gemini:gemini-model)",
                      "[2/2] camera: unchanged, saved card reused"]
 
 
-def test_a_failed_card_does_not_stop_the_report(data: Data) -> None:
-    data.topics()
+def test_a_failed_card_does_not_stop_the_report(grouped_store: MemoryStore, tmp_path: Path) -> None:
     llm = FakeLLM("gemini", LLMRequestError("gemini: refused"))
-    result = builder(data, llm).run("Phone X")
+    result = builder(grouped_store, tmp_path, llm).run("Phone X")
     assert result.failed == {"camera": "gemini: refused"}
     assert result.cards_new == ["battery"]
     report = result.path.read_text(encoding="utf-8")
     assert "*Summary not available this time: gemini: refused.*" in report
 
 
-def test_when_every_provider_is_out_the_rest_wait(data: Data) -> None:
-    data.topics()
+def test_when_every_provider_is_out_the_rest_wait(
+    grouped_store: MemoryStore, tmp_path: Path
+) -> None:
     llm = FakeLLM("gemini", ProviderExhaustedError("gemini: used up"))
-    result = builder(data, llm).run("Phone X")
+    result = builder(grouped_store, tmp_path, llm).run("Phone X")
     assert result.stopped == "gemini: used up"
     assert set(result.failed) == {"camera", "battery"}
     assert len(llm.calls) == 1
     assert result.path.is_file()
 
 
-def test_backup_and_notes(data: Data) -> None:
-    data.topics()
-    (data.folder / "bad.json").write_text("{", encoding="utf-8")
+def test_backup_and_notes(grouped_store: MemoryStore, tmp_path: Path) -> None:
     main = FakeLLM("gemini", ProviderExhaustedError("gemini: used up"))
     backup = FakeLLM("groq", answer(dislikes=[{"text": "x", "sources": ["C1", "C77"]}]))
-    result = builder(data, main, backup).run("Phone X")
+    result = builder(grouped_store, tmp_path, main, backup).run("Phone X")
     assert result.cards_new == ["camera", "battery"]
     assert "camera: dislikes: unknown source IDs dropped: C77" in result.notes
-    assert any("unreadable files were skipped" in n for n in result.notes)
-    assert any("not in the topics file yet" in n for n in result.notes)  # from totals
+    assert any("have no standard topic yet" in n for n in result.notes)  # from totals
 
 
-def test_report_errors(data: Data, tmp_path: Path) -> None:
-    with pytest.raises(NoTopicsFileError):
-        builder(data, FakeLLM("gemini")).run("Phone X")
+def test_report_errors(store: MemoryStore, tmp_path: Path) -> None:
+    with pytest.raises(NoTopicsError):
+        builder(store, tmp_path, FakeLLM("gemini")).run("Phone X")
     with pytest.raises(NothingToCountError):
-        builder(Data(tmp_path / "empty"), FakeLLM("gemini")).run("Phone X")
+        builder(MemoryStore(), tmp_path, FakeLLM("gemini")).run("Phone X")
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_default_builder_uses_only_providers_with_keys() -> None:
     assert [c.provider for c in REPORT_PROVIDERS] == ["gemini", "groq"]
-    built = default_report_builder(Settings(groq_api_key="test-key"), lambda line: None)
+    built = default_report_builder(Settings(groq_api_key="test-key"), lambda line: None,
+                                   MemoryStore())
     assert [name for name, _ in built._failover._workers] == ["groq"]
+
+
+def test_report_with_the_real_database(tmp_path: Path, built_db: Engine) -> None:
+    store = Store(built_db)
+    now = NOW.isoformat()
+    store.save_run({
+        "summary": {"product": PRODUCT, "keywords": [], "started_at": now},
+        "videos": [{
+            "details": {"video_id": "v1", "title": "A look"},
+            "comments": {"video_id": "v1", "status": "ok", "comments": [
+                {"comment_id": "c1", "text": "the camera is blurry", "like_count": 3,
+                 "published_at": "2026-10-14T10:00:00Z"}]},
+            "transcript": {"video_id": "v1", "status": "no_captions", "transcript": None},
+        }],
+    })
+    labelled = row("c1", "negative", [("camera", "negative")])
+    store.save_comment_labels({
+        "product": PRODUCT, "video_id": "v1", "prompt_version": "c1", "created_at": now,
+        "comments": [{**labelled, "text": "", "copies": 0, "model": "gemini:m", "error": ""}],
+    })
+    store.save_topic_map(a_topic_map().to_record())
+
+    result = builder(store, tmp_path, FakeLLM("gemini")).run(PRODUCT)
+    assert result.cards_new == ["camera"]
+    assert '"the camera is blurry"' in result.path.read_text(encoding="utf-8")
+
+    again = FakeLLM("gemini")
+    result = builder(store, tmp_path, again).run(PRODUCT)
+    assert (result.cards_new, result.cards_reused, again.calls) == ([], ["camera"], [])

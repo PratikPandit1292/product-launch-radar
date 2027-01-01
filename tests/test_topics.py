@@ -1,7 +1,6 @@
 import json
 from collections import Counter
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -28,11 +27,14 @@ from launch_radar.topics import (
     collect_names,
     default_topic_merger,
     load_topic_map,
+    move_names,
     norm,
     topic_map_from_record,
     topic_range,
 )
+from memory_store import MemoryStore
 
+PRODUCT = "Phone X"
 NOW = datetime(2026, 12, 30, 9, 0, tzinfo=UTC)
 
 
@@ -83,42 +85,30 @@ def grouping(topics: dict[str, list[str]], other: list[str] | None = None) -> To
 # --- counting the names --------------------------------------------------------------
 
 
-def write_video(folder: Path, video_id: str, names: list[str], status: str = "ok") -> None:
-    folder.mkdir(parents=True, exist_ok=True)
-    record = {
-        "status": status,
-        "combined": {
-            "overall_sentiment": "positive",
-            "aspects": [{"name": n, "sentiment": "positive"} for n in names],
-        },
-    }
-    (folder / f"{video_id}.json").write_text(json.dumps(record), encoding="utf-8")
+def add_video(store: MemoryStore, video_id: str, names: list[str], status: str = "ok",
+              product: str = PRODUCT) -> None:
+    store.add_video(product, video_id, [{"name": n, "sentiment": "positive"} for n in names],
+                    status=status)
 
 
-def write_comments(folder: Path, video_id: str, rows: list[tuple[str, list[str]]]) -> None:
-    folder.mkdir(parents=True, exist_ok=True)
-    record = {
-        "comments": [
-            {"status": status, "aspects": [{"name": n, "sentiment": "neutral"} for n in names]}
-            for status, names in rows
-        ]
-    }
-    (folder / f"{video_id}.comments.json").write_text(json.dumps(record), encoding="utf-8")
+def add_comments(store: MemoryStore, video_id: str, rows: list[tuple[str, list[str]]]) -> None:
+    store.add_comments(PRODUCT, video_id, [
+        {"status": status, "aspects": [{"name": n, "sentiment": "neutral"} for n in names]}
+        for status, names in rows
+    ])
 
 
-def test_collect_names_counts_videos_and_comments(tmp_path: Path) -> None:
-    folder = tmp_path / "phone-x"
-    write_video(folder, "v1", ["Camera", "battery  life"])
-    write_video(folder, "v2", ["camera"], status="partial")
-    write_video(folder, "v3", ["price"], status="failed")  # left out
-    write_comments(folder, "v1", [("ok", ["camera", "price"]), ("failed", ["design"])])
-    (folder / "broken.json").write_text("{", encoding="utf-8")
-    write_video(tmp_path / "other-product", "v9", ["sunroof"])
+def test_collect_names_counts_videos_and_comments() -> None:
+    store = MemoryStore()
+    add_video(store, "v1", ["Camera", "battery  life"])
+    add_video(store, "v2", ["camera"], status="partial")
+    add_video(store, "v3", ["price"], status="failed")  # left out
+    add_comments(store, "v1", [("ok", ["camera", "price"]), ("failed", ["design"])])
 
-    counts = collect_names("Phone X", tmp_path)
+    counts = collect_names(store.load_extractions(PRODUCT))
 
     assert counts == Counter({"camera": 3, "battery life": 1, "price": 1})
-    assert collect_names("Nothing Here", tmp_path) == Counter()
+    assert collect_names([]) == Counter()
 
 
 def test_topic_range_asks_6_to_10_unless_there_are_few_names() -> None:
@@ -243,46 +233,78 @@ def test_map_lookup_and_round_trip() -> None:
         {"created_at": None, "topics": "nope"},
     ],
 )
-def test_broken_hand_edits_are_rejected(change: dict[str, Any]) -> None:
+def test_broken_mappings_are_rejected(change: dict[str, Any]) -> None:
     record = {**a_map().to_record(), **change}
     with pytest.raises(ValueError):
         topic_map_from_record(record)
 
 
-def test_load_topic_map(tmp_path: Path) -> None:
-    path = tmp_path / "phone-x.json"
-    assert load_topic_map(path) is None
-    path.write_text(json.dumps(a_map().to_record()), encoding="utf-8")
-    assert load_topic_map(path) == a_map()
-    path.write_text("{", encoding="utf-8")
-    with pytest.raises(ValueError, match="broken.*--fresh"):
-        load_topic_map(path)
+def test_load_topic_map() -> None:
+    store = MemoryStore()
+    assert load_topic_map(store, PRODUCT) is None
+    store.save_topic_map(a_map().to_record())
+    assert load_topic_map(store, PRODUCT) == a_map()
+
+
+# --- moving a name ---------------------------------------------------------------------------
+
+LATER = datetime(2026, 12, 31, 9, 0, tzinfo=UTC)
+
+
+def test_move_names_between_topics_and_other() -> None:
+    before = a_map()
+    moved, notes = move_names(
+        before, [(" Photos ", "Other"), ("overall", "camera"), ("price", "price")], LATER
+    )
+    assert moved.topics == {"camera": ["camera", "overall"], "price": ["price"]}
+    assert moved.other == ["photos"]
+    assert (moved.created_at, moved.updated_at) == (before.created_at, LATER.isoformat())
+    assert notes == ["'photos' moved from 'camera' to 'other'",
+                     "'overall' moved from 'other' to 'camera'",
+                     "'price' is already under 'price'"]
+    assert before == a_map()  # the old mapping is left alone
+
+
+def test_a_topic_that_loses_its_last_name_is_removed() -> None:
+    moved, notes = move_names(a_map(), [("price", "camera")], LATER)
+    assert moved.topics == {"camera": ["camera", "photos", "price"]}
+    assert notes[-1] == "topic 'price' has no names left, so it is gone"
+    assert topic_map_from_record(moved.to_record()) == moved
+
+
+@pytest.mark.parametrize(
+    ("move", "message"),
+    [
+        (("sunroof", "camera"), "'sunroof' is not a known topic name"),
+        (("photos", "sunroof"), "no standard topic 'sunroof'; choose from: camera, price, other"),
+    ],
+)
+def test_move_names_refuses_what_does_not_exist(move: tuple[str, str], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        move_names(a_map(), [("overall", "price"), move], LATER)
 
 
 # --- the grouper and the merger ------------------------------------------------------------
 
 
-def merger(tmp_path: Path, *clients: FakeLLM) -> TopicMerger:
-    return TopicMerger(
-        [grouper(c) for c in clients],
-        extractions_dir=tmp_path / "extractions",
-        topics_dir=tmp_path / "topics",
-        clock=lambda: NOW,
-    )
+def merger(store: MemoryStore, *clients: FakeLLM) -> TopicMerger:
+    return TopicMerger([grouper(c) for c in clients], store=store, clock=lambda: NOW)
 
 
-def small_product(tmp_path: Path) -> None:
-    folder = tmp_path / "extractions" / "phone-x"
-    write_video(folder, "v1", ["camera", "photos", "price"])
-    write_comments(folder, "v1", [("ok", ["camera", "overall"]), ("ok", ["camera"])])
+@pytest.fixture
+def store() -> MemoryStore:
+    """A small product: 4 names, no mapping yet."""
+    s = MemoryStore()
+    add_video(s, "v1", ["camera", "photos", "price"])
+    add_comments(s, "v1", [("ok", ["camera", "overall"]), ("ok", ["camera"])])
+    return s
 
 
-def test_first_run_groups_everything_and_saves_the_map(tmp_path: Path) -> None:
-    small_product(tmp_path)
+def test_first_run_groups_everything_and_saves_the_map(store: MemoryStore) -> None:
     llm = FakeLLM("gemini", answer({"camera": ["camera", "photos"], "price": ["price"]},
                                    ["overall"]))
 
-    result = merger(tmp_path, llm).run("Phone X")
+    result = merger(store, llm).run("Phone X")
 
     sent = llm.calls[0][0].text
     assert "Make between 1 and 4 standard topics." in sent
@@ -290,41 +312,33 @@ def test_first_run_groups_everything_and_saves_the_map(tmp_path: Path) -> None:
     assert result.new_names == 4
     assert result.model == "gemini:gemini-model"
     assert result.topic_counts() == {"camera": 4, "price": 1, OTHER: 1}
-    saved = json.loads((tmp_path / "topics" / "phone-x.json").read_text(encoding="utf-8"))
+    saved = store.topic_maps[PRODUCT]
     assert saved["prompt_version"] == TOPIC_PROMPT_VERSION
     assert saved["topics"][0] == {"name": "camera", "members": ["camera", "photos"]}
     assert saved["created_at"] == saved["updated_at"] == NOW.isoformat()
 
 
-def test_nothing_new_means_no_llm_call(tmp_path: Path) -> None:
-    small_product(tmp_path)
-    (tmp_path / "topics").mkdir()
+def test_nothing_new_means_no_llm_call(store: MemoryStore) -> None:
     saved = a_map(topics={"camera": ["camera", "photos"], "price": ["price"]})
-    (tmp_path / "topics" / "phone-x.json").write_text(
-        json.dumps(saved.to_record()), encoding="utf-8"
-    )
+    store.save_topic_map(saved.to_record())
     llm = FakeLLM("gemini")
 
-    result = merger(tmp_path, llm).run("Phone X")
+    result = merger(store, llm).run("Phone X")
 
     assert llm.calls == []
     assert (result.new_names, result.model, result.topic_map) == (0, "", saved)
 
 
-def test_new_names_join_the_existing_topics(tmp_path: Path) -> None:
-    small_product(tmp_path)
-    write_comments(tmp_path / "extractions" / "phone-x", "v2",
-                   [("ok", ["selfie camera", "box contents"])])
-    path = tmp_path / "topics" / "phone-x.json"
-    path.parent.mkdir()
-    path.write_text(json.dumps(a_map().to_record()), encoding="utf-8")
+def test_new_names_join_the_existing_topics(store: MemoryStore) -> None:
+    add_comments(store, "v2", [("ok", ["selfie camera", "box contents"])])
+    store.save_topic_map(a_map().to_record())
     llm = FakeLLM(
         "gemini",
         answer({"selfies": ["selfie camera"]}),  # not an existing topic: asked again
         answer({"camera": ["selfie camera"]}, ["box contents"]),
     )
 
-    result = merger(tmp_path, llm).run("Phone X")
+    result = merger(store, llm).run("Phone X")
 
     first = llm.calls[0][0].text
     assert "- camera (includes: camera, photos)" in first
@@ -335,63 +349,51 @@ def test_new_names_join_the_existing_topics(tmp_path: Path) -> None:
     assert result.topic_map.other == ["overall", "box contents"]
     assert result.topic_map.created_at == a_map().created_at
     assert result.topic_map.updated_at == NOW.isoformat()
-    assert load_topic_map(path) == result.topic_map
+    assert load_topic_map(store, PRODUCT) == result.topic_map
     assert result.notes == []
 
 
-def test_many_new_names_suggest_a_fresh_run(tmp_path: Path) -> None:
-    small_product(tmp_path)
-    path = tmp_path / "topics" / "phone-x.json"
-    path.parent.mkdir()
-    path.write_text(json.dumps(a_map(topics={"camera": ["camera"]}, other=[]).to_record()),
-                    encoding="utf-8")
+def test_many_new_names_suggest_a_fresh_run(store: MemoryStore) -> None:
+    store.save_topic_map(a_map(topics={"camera": ["camera"]}, other=[]).to_record())
     llm = FakeLLM("gemini", answer({"camera": ["photos"]}, ["price", "overall"]))
-    result = merger(tmp_path, llm).run("Phone X")
+    result = merger(store, llm).run("Phone X")
     assert "run again with --fresh" in result.notes[-1]
 
 
-def test_fresh_ignores_the_saved_map(tmp_path: Path) -> None:
-    small_product(tmp_path)
-    path = tmp_path / "topics" / "phone-x.json"
-    path.parent.mkdir()
-    path.write_text("{ broken", encoding="utf-8")  # --fresh is the way out of a broken file
+def test_fresh_ignores_the_saved_map(store: MemoryStore) -> None:
+    store.save_topic_map(a_map().to_record())
     llm = FakeLLM("gemini", answer({"camera": ["camera", "photos", "price"]}, ["overall"]))
-    result = merger(tmp_path, llm).run("Phone X", fresh=True)
+    result = merger(store, llm).run("Phone X", fresh=True)
     assert result.new_names == 4
-    assert load_topic_map(path) == result.topic_map
-    with pytest.raises(ValueError, match="broken"):
-        path.write_text("{ broken", encoding="utf-8")
-        merger(tmp_path, FakeLLM("gemini")).run("Phone X")
+    assert load_topic_map(store, PRODUCT) == result.topic_map
 
 
-def test_no_names_is_an_error(tmp_path: Path) -> None:
+def test_no_names_is_an_error() -> None:
     with pytest.raises(NoTopicNamesError):
-        merger(tmp_path, FakeLLM("gemini")).run("Phone X")
+        merger(MemoryStore(), FakeLLM("gemini")).run("Phone X")
 
 
-def test_backup_takes_over_when_main_is_used_up(tmp_path: Path) -> None:
-    small_product(tmp_path)
+def test_backup_takes_over_when_main_is_used_up(store: MemoryStore) -> None:
     main = FakeLLM("gemini", ProviderExhaustedError("gemini: used up"))
     backup = FakeLLM("groq", answer({"camera": ["camera", "photos"]}, ["price", "overall"]))
-    result = merger(tmp_path, main, backup).run("Phone X")
+    result = merger(store, main, backup).run("Phone X")
     assert result.model == "groq:groq-model"
 
 
-def test_errors_when_no_answer_can_be_used(tmp_path: Path) -> None:
-    small_product(tmp_path)
+def test_errors_when_no_answer_can_be_used(store: MemoryStore) -> None:
     with pytest.raises(AllProvidersDownError):
-        merger(tmp_path, FakeLLM("gemini", ProviderExhaustedError("used up"))).run("Phone X")
+        merger(store, FakeLLM("gemini", ProviderExhaustedError("used up"))).run("Phone X")
     bad = FakeLLM("gemini", *["not json"] * 4)
     with pytest.raises(ExtractionFailedError):
-        merger(tmp_path, bad).run("Phone X")
-    assert not (tmp_path / "topics" / "phone-x.json").exists()
+        merger(store, bad).run("Phone X")
+    assert store.topic_maps == {}
 
 
 def test_default_merger_uses_only_providers_with_keys() -> None:
     assert [c.provider for c in TOPIC_PROVIDERS] == ["gemini", "groq"]
     assert TOPIC_PROVIDERS[0].thinking_level == "high"
     assert TOPIC_PROVIDERS[1].reasoning_effort == "low"
-    merger_ = default_topic_merger(Settings(groq_api_key="test-key"))
+    merger_ = default_topic_merger(Settings(groq_api_key="test-key"), MemoryStore())
     assert [name for name, _ in merger_._failover._workers] == ["groq"]
     with pytest.raises(ValueError):
-        default_topic_merger(Settings())
+        default_topic_merger(Settings(), MemoryStore())

@@ -17,20 +17,18 @@ from launch_radar.cli import (
     EXIT_FAILED,
     EXIT_OK,
     EXIT_USAGE,
-    OpenStore,
     build_parser,
     main,
-    open_store,
 )
 from launch_radar.collector import RunResult, RunSummary
 from launch_radar.comments import CommentSummary, RunComments
 from launch_radar.config import Settings
 from launch_radar.db import DatabaseError, connect
-from launch_radar.db.store import Store
+from launch_radar.db.store import OpenStore, Store, open_store
 from launch_radar.extract import ExtractSummary, RunVideos
 from launch_radar.llm import AllProvidersDownError
 from launch_radar.quota import QuotaExceededError
-from launch_radar.report import NoTopicsFileError, ReportResult
+from launch_radar.report import NoTopicsError, ReportResult
 from launch_radar.topics import NoTopicNamesError, TopicMap, TopicResult
 from launch_radar.totals import NothingToCountError, Totals
 
@@ -276,7 +274,6 @@ class FakeRunner:
         return ExtractSummary(
             product=run_videos.product,
             run_path=run_videos.run_path,
-            out_dir=Path("data/extractions/phone-x"),
             counts={
                 "videos_ok": 2,
                 "videos_partial": 1,
@@ -507,7 +504,6 @@ class FakeCommentRunner:
         return CommentSummary(
             product=source.product,
             run_path=source.run_path,
-            out_dir=Path("data/extractions/phone-x"),
             counts={
                 "prep_kept": 120,
                 "prep_lang_other": 7,
@@ -646,7 +642,7 @@ class FakeTopicMerger:
         counts = Counter({"mileage": 7, "fuel efficiency": 3, "looks": 12, "car": 2})
         notes = ["forgotten by the LLM, put in 'other': 'car'"]
         return TopicResult(
-            product, Path("data/topics/phone-x.json"), topic_map, counts, 4, self.model, notes
+            product, topic_map, counts, 4, self.model, notes
         )
 
 
@@ -659,7 +655,8 @@ def run_topics_cli(
         load_settings=lambda: settings or Settings(gemini_api_key=SECRET),
         out=out,
         err=err,
-        make_topic_merger=lambda s: merger,
+        make_topic_merger=lambda s, store: merger,
+        open_store=fake_database,
     )
     output, errors = out.getvalue(), err.getvalue()
     assert SECRET not in output + errors
@@ -672,15 +669,14 @@ def test_topics_prints_the_grouping() -> None:
     assert (code, err) == (EXIT_OK, "")
     assert merger.calls == [("Phone X", True)]
     lines = out.splitlines()
-    assert lines[0] == "Topics file : " + str(Path("data/topics/phone-x.json"))
-    assert lines[1] == "Names       : 4 different (24 uses), 4 new, grouped by gemini:m"
-    assert lines[2] == "Topics      : 2 standard topics, plus 'other'"
-    assert lines[3:6] == [
+    assert lines[0] == "Names       : 4 different (24 uses), 4 new, grouped by gemini:m"
+    assert lines[1] == "Topics      : 2 standard topics, plus 'other'"
+    assert lines[2:5] == [
         "  design     12  looks 12",
         "  mileage    10  mileage 7, fuel efficiency 3",  # unused "old name" not shown
         "  other       2  car 2",
     ]
-    assert lines[6] == "Note        : forgotten by the LLM, put in 'other': 'car'"
+    assert lines[5] == "Note        : forgotten by the LLM, put in 'other': 'car'"
 
 
 def test_topics_without_new_names_says_nothing_was_sent() -> None:
@@ -706,8 +702,8 @@ def test_topics_usage_errors() -> None:
     ("error", "message"),
     [
         (AllProvidersDownError("gemini: used up"), "could not group the topics: gemini: used up"),
-        (ValueError("the topics file x is broken"), "Error: the topics file x is broken"),
-        (KeyboardInterrupt(), "saved topics file was not changed"),
+        (DatabaseError("cannot connect"), "Error: cannot connect"),
+        (KeyboardInterrupt(), "saved topics were not changed"),
     ],
 )
 def test_topics_failures_exit_1(error: BaseException, message: str) -> None:
@@ -722,6 +718,98 @@ def test_topics_warns_when_only_the_backup_key_is_set() -> None:
     )
     assert code == EXIT_OK
     assert "only the backup (Groq) is used" in err
+
+
+def saved_topics(**topics: list[str]) -> TopicMap:
+    return TopicMap("Phone X", topics, ["car"], "gemini:m", "t1",
+                    "2026-12-30T09:00:00+00:00", "2026-12-30T09:00:00+00:00")
+
+
+def run_move_cli(argv: list[str], topic_map: TopicMap | None) -> tuple[int, str, str, list[Any]]:
+    """`topics` with no LLM key, on a database that holds `topic_map`."""
+    saves: list[Any] = []
+
+    class OneMap(Store):
+        def load_topic_map(self, product: str) -> dict[str, Any] | None:
+            return None if topic_map is None else topic_map.to_record()
+
+        def save_topic_map(self, record: dict[str, Any]) -> None:
+            saves.append(record)
+
+    @contextmanager
+    def opened(settings: Settings) -> Iterator[Store]:
+        yield OneMap(connect("postgresql://u@127.0.0.1:1/unused"))
+
+    def never(*args: object) -> FakeTopicMerger:
+        raise AssertionError("--move must not use the LLM")
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(["topics", "Phone X", *argv], load_settings=Settings, out=out, err=err,
+                make_topic_merger=never, open_store=opened)
+    return code, out.getvalue(), err.getvalue(), saves
+
+
+def test_topics_move_changes_the_saved_topics_without_an_llm_key() -> None:
+    before = saved_topics(mileage=["mileage", "looks"], design=["design"])
+    code, out, err, saves = run_move_cli(
+        ["--move", "Looks", "design", "--move", "car", "design"], before)
+    assert (code, err) == (EXIT_OK, "")
+    assert out.splitlines() == [
+        "Topics      : 'looks' moved from 'mileage' to 'design'",
+        "Topics      : 'car' moved from 'other' to 'design'",
+        'Next        : launch-radar report "Phone X" uses the new topics',
+    ]
+    (record,) = saves
+    assert record["topics"] == [{"name": "mileage", "members": ["mileage"]},
+                                {"name": "design", "members": ["design", "looks", "car"]}]
+    assert record["other"] == []
+
+
+def test_topics_move_errors_change_nothing() -> None:
+    topics = saved_topics(mileage=["mileage"])
+    code, _, err, saves = run_move_cli(["--move", "mileage", "engine"], topics)
+    assert (code, saves) == (EXIT_FAILED, [])
+    assert "no standard topic 'engine'; choose from: mileage, other. Nothing was changed." in err
+    code, _, err, saves = run_move_cli(["--move", "mileage", "other"], None)
+    assert (code, saves) == (EXIT_USAGE, [])
+    assert 'no topics yet. Run: launch-radar topics "Phone X"' in err
+    with pytest.raises(SystemExit) as stopped:  # regrouping would undo the move
+        run_move_cli(["--fresh", "--move", "mileage", "other"], topics)
+    assert stopped.value.code == EXIT_USAGE
+
+
+def test_topics_move_with_the_real_database(built_db: Engine) -> None:
+    store = Store(built_db)
+    store.save_topic_map(saved_topics(mileage=["mileage", "looks"], design=["design"]).to_record())
+
+    @contextmanager
+    def opened(settings: Settings) -> Iterator[Store]:
+        yield store
+
+    code = main(["topics", "Phone X", "--move", "looks", "design"], load_settings=Settings,
+                out=io.StringIO(), err=io.StringIO(), open_store=opened)
+    saved = store.load_topic_map("Phone X")
+    assert code == EXIT_OK and saved is not None
+    assert saved["topics"][1] == {"name": "design", "members": ["design", "looks"]}
+
+
+@pytest.mark.parametrize("command", ["topics", "totals", "report"])
+def test_reading_commands_need_a_database(command: str) -> None:
+    def never(*args: object) -> Any:
+        raise AssertionError("nothing may start")
+
+    for url, expected, message in (
+        ("", EXIT_USAGE, "DATABASE_URL is not set"),
+        ("postgresql://u:s3cret@127.0.0.1:1/x", EXIT_FAILED, "cannot connect"),
+    ):
+        err = io.StringIO()
+        code = main([command, "Phone X"], out=io.StringIO(), err=err, make_topic_merger=never,
+                    count_totals=never, make_report_builder=never,
+                    load_settings=lambda u=url: Settings(  # type: ignore[misc]
+                        gemini_api_key=SECRET, groq_api_key=SECRET, database_url=u))
+        errors = err.getvalue()
+        assert code == expected and message in errors
+        assert errors.count("\n") == 1 and "s3cret" not in errors
 
 
 # --- totals ----------------------------------------------------------------------------
@@ -739,7 +827,7 @@ def score(aspect: str | None, source: str, language: str, pos: int, neu: int, ne
 def a_totals(sponsored: int = 0, flags: bool = True) -> Totals:
     record = {
         "based_on": {"videos": 2, "comments": 40, "videos_with_comments": 3,
-                     "sponsored_videos": sponsored, "no_date": 0, "files_skipped": 0},
+                     "sponsored_videos": sponsored, "no_date": 0},
         "aspect_scores": [
             score("mileage", "comment", "en", 2, 2, 10),
             score("mileage", "comment", "hinglish", 1, 0, 9),
@@ -754,45 +842,45 @@ def a_totals(sponsored: int = 0, flags: bool = True) -> Totals:
         ],
         "red_flags": [{"source": "comment", "type": "defect", "count": 2}] if flags else [],
     }
-    return Totals("Phone X", Path("data/totals/phone-x.json"), record, ["a note"])
+    return Totals("Phone X", record, ["a note"])
 
 
-def run_totals_cli(count: Callable[[str], Totals]) -> tuple[int, str, str]:
+def run_totals_cli(count: Callable[[str, Store], Totals]) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     code = main(["totals", "Phone X"], load_settings=Settings, out=out, err=err,
-                count_totals=count)
+                count_totals=count, open_store=fake_database)
     return code, out.getvalue(), err.getvalue()
 
 
 def test_totals_prints_the_table() -> None:
     asked: list[str] = []
 
-    def count(product: str) -> Totals:
+    def count(product: str, store: Store) -> Totals:
         asked.append(product)
         return a_totals()
 
     code, out, err = run_totals_cli(count)
     assert (code, err, asked) == (EXIT_OK, "", ["Phone X"])  # no LLM key needed
     lines = out.splitlines()
-    assert lines[1] == "Based on    : 40 comments under 3 videos, 2 video reviews"
-    assert lines[2] == "Audience    : 38% positive, 38% neutral, 25% negative (40)"
-    assert lines[3] == "Reviewers   : 1 positive, 0 neutral, 1 negative"
-    assert "Sponsored   : none found by the sponsorship rules (FR-11)" in lines[4]
-    assert lines[5].split() == ["topic", "opinions", "pos", "neu", "neg", "audience",
+    assert lines[0] == "Based on    : 40 comments under 3 videos, 2 video reviews"
+    assert lines[1] == "Audience    : 38% positive, 38% neutral, 25% negative (40)"
+    assert lines[2] == "Reviewers   : 1 positive, 0 neutral, 1 negative"
+    assert "Sponsored   : none found by the sponsorship rules (FR-11)" in lines[3]
+    assert lines[4].split() == ["topic", "opinions", "pos", "neu", "neg", "audience",
                                 "reviewers", "English", "neg", "Hindi", "neg"]
-    assert lines[6].split() == ["mileage", "25", "12%", "8%", "80%", "24", "1",
+    assert lines[5].split() == ["mileage", "25", "12%", "8%", "80%", "24", "1",
                                 "73%", "(15)", "90%", "(10)"]
-    assert lines[7].split() == ["design", "3", "100%", "0%", "0%", "3", "0", "0%", "(3)",
+    assert lines[6].split() == ["design", "3", "100%", "0%", "0%", "3", "0", "0%", "(3)",
                                 "-", "few"]
-    assert lines[8].split()[0] == "other"
-    assert lines[9] == "Red flags   : 2 defect (audience)"
-    assert lines[10] == ("By week     : audience, negative share: 2026-W41 20% (25) | "
+    assert lines[7].split()[0] == "other"
+    assert lines[8] == "Red flags   : 2 defect (audience)"
+    assert lines[9] == ("By week     : audience, negative share: 2026-W41 20% (25) | "
                          "2026-W42 33% (15)")
     assert lines[-1] == "Note        : a note"
 
 
 def test_totals_shows_sponsored_split_when_found() -> None:
-    code, out, _ = run_totals_cli(lambda p: a_totals(sponsored=1, flags=False))
+    code, out, _ = run_totals_cli(lambda p, store: a_totals(sponsored=1, flags=False))
     assert code == EXIT_OK
     assert ("Sponsored   : 1 videos; negative share: sponsored 33% (15), "
             "organic 22% (27)") in out
@@ -803,11 +891,11 @@ def test_totals_shows_sponsored_split_when_found() -> None:
     ("error", "code", "message"),
     [
         (NothingToCountError("none"), EXIT_USAGE, 'launch-radar comments "Phone X"'),
-        (ValueError("the topics file x is broken"), EXIT_FAILED, "topics file x is broken"),
+        (DatabaseError("cannot connect"), EXIT_FAILED, "Error: cannot connect"),
     ],
 )
 def test_totals_errors(error: Exception, code: int, message: str) -> None:
-    def count(product: str) -> Totals:
+    def count(product: str, store: Store) -> Totals:
         raise error
 
     got, _, err = run_totals_cli(count)
@@ -842,13 +930,13 @@ def run_report_cli(
     out, err = io.StringIO(), io.StringIO()
     made: list[FakeReportBuilder] = []
 
-    def make(s: Settings, progress: Callable[[str], None]) -> FakeReportBuilder:
+    def make(s: Settings, progress: Callable[[str], None], store: Store) -> FakeReportBuilder:
         made.append(FakeReportBuilder(progress, error, stopped))
         return made[-1]
 
     code = main(["report", "Phone X"],
                 load_settings=lambda: settings or Settings(gemini_api_key=SECRET),
-                out=out, err=err, make_report_builder=make)
+                out=out, err=err, make_report_builder=make, open_store=fake_database)
     assert SECRET not in out.getvalue() + err.getvalue()
     return code, out.getvalue(), err.getvalue(), made
 
@@ -876,8 +964,8 @@ def test_report_stopped_early_exits_1_but_is_saved() -> None:
     ("error", "code", "message"),
     [
         (NothingToCountError("none"), EXIT_USAGE, 'launch-radar comments "Phone X"'),
-        (NoTopicsFileError("none"), EXIT_USAGE, 'launch-radar topics "Phone X"'),
-        (ValueError("the topics file x is broken"), EXIT_FAILED, "topics file x is broken"),
+        (NoTopicsError("none"), EXIT_USAGE, 'launch-radar topics "Phone X"'),
+        (DatabaseError("cannot connect"), EXIT_FAILED, "Error: cannot connect"),
         (KeyboardInterrupt(), EXIT_FAILED, "Stopped."),
     ],
 )

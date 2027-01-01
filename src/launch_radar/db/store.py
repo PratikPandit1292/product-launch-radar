@@ -1,7 +1,7 @@
 """Saving and loading everything the pipeline keeps, in PostgreSQL (ADR-0003, M4 step 2).
 
-The store takes and returns the same records as the JSON files it replaces (a run file, an
-extraction file, a topics file, a report card), so the steps around it need few changes.
+The store takes and returns the same records as the JSON files it replaced (a run, an
+extraction, a topic mapping, a report card), so the steps around it needed few changes.
 Each `save_*` is one transaction, and saving the same thing twice changes nothing.
 
 Rules kept here:
@@ -13,17 +13,19 @@ Rules kept here:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import Connection, Engine, and_, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from launch_radar.cache import RETENTION_DAYS
-from launch_radar.db import transaction
+from launch_radar.config import Settings
+from launch_radar.db import DatabaseError, connect, require_up_to_date, transaction
 from launch_radar.db.models import (
+    AspectScore,
     Comment,
     Extraction,
     Product,
@@ -455,7 +457,7 @@ class Store:
     # --- topics ---------------------------------------------------------------
 
     def save_topic_map(self, record: Record) -> None:
-        """Replace the product's topic mapping, given in the topics file's shape."""
+        """Replace the product's topic mapping, as `topics.TopicMap.to_record()` gives it."""
         record = _storable(record)
         groups = [(str(t["name"]), t["members"]) for t in record["topics"]]
         groups.append(("other", record.get("other") or []))
@@ -475,7 +477,7 @@ class Store:
                 db.execute(insert(TopicMapRow), rows)
 
     def load_topic_map(self, product: str) -> Record | None:
-        """The mapping in the topics file's shape, topics in their saved order, or None."""
+        """The mapping as a `topics.TopicMap` record, topics in their saved order, or None."""
         with self._begin() as db:
             rows = db.execute(
                 select(TopicMapRow.__table__, Product.name)
@@ -495,6 +497,27 @@ class Store:
             "topics": [{"name": name, "members": members} for name, members in topics.items()],
             "other": other,
         }
+
+    # --- totals ----------------------------------------------------------------
+
+    def save_scores(
+        self, product: str, aspect_rows: Iterable[Record], overall_rows: Iterable[Record]
+    ) -> None:
+        """Replace the product's opinion counts (FR-16), given as `totals.count_rows()` rows.
+        An overall row has no aspect."""
+        with self._begin() as db:
+            product_id = self._ensure_product(db, product)
+            db.execute(delete(AspectScore).where(AspectScore.product_id == product_id))
+            rows = [
+                {"product_id": product_id, "aspect": row.get("aspect"),
+                 "day": date.fromisoformat(row["date"]) if row["date"] else None,
+                 "sponsor_group": row["group"],
+                 **{name: row[name] for name in (
+                     "language", "source", "positive", "neutral", "negative")}}
+                for row in (*aspect_rows, *overall_rows)
+            ]
+            if rows:
+                db.execute(insert(AspectScore), rows)
 
     # --- report cards ----------------------------------------------------------
 
@@ -550,3 +573,29 @@ class Store:
             db.execute(update(Run).where(Run.started_at < cutoff).values(
                 stats=Run.stats.op("-")("video_ids")))
         return deleted
+
+
+# --- opening it ----------------------------------------------------------------
+
+
+class NoDatabaseError(DatabaseError):
+    """DATABASE_URL is missing or not an address: a usage error, not a failed run."""
+
+
+@contextmanager
+def open_store(settings: Settings) -> Iterator[Store]:
+    """The database, checked before any quota or LLM call is spent."""
+    if not settings.database_url:
+        raise NoDatabaseError("DATABASE_URL is not set. Add it to .env (see .env.example)")
+    try:
+        engine = connect(settings.database_url)
+    except DatabaseError as exc:
+        raise NoDatabaseError(str(exc)) from None
+    try:
+        require_up_to_date(engine)
+        yield Store(engine)
+    finally:
+        engine.dispose()
+
+
+OpenStore = Callable[[Settings], AbstractContextManager[Store]]

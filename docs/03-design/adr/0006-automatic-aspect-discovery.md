@@ -11,7 +11,7 @@ How pass 2 works:
   - Small slips are fixed and noted: a forgotten name goes to `other`, an invented name is dropped, a name placed twice keeps its first place, and a topic the LLM calls "other" joins the `other` list.
   - Real problems are sent back to the LLM, up to 3 times (FR-13): a repeated topic, too few or too many topics, or many forgotten names.
   - With fewer than 10 different names, fewer than 6 topics are allowed.
-- **The mapping is a readable file** (`data/topics/<product>.json`) and can be corrected by hand. A broken file is never silently replaced. Extraction files are never rewritten: the mapping is applied when data is read, so a correction needs no new LLM calls.
+- **The mapping is saved in the database** (`topic_map`; a JSON file until M4, see ADR-0003) and can be corrected with `launch-radar topics "<product>" --move NAME TOPIC`. A name or topic that does not exist is refused and nothing changes. Extractions are never rewritten: the mapping is applied when data is read, so correcting it needs no LLM call. The next report writes new cards only for topics whose comments changed.
 - **Names stay stable.** A later run sends only names the mapping does not know yet, and the LLM must place them in the existing topics or in `other`. Standard names therefore stay the same from week to week, which trends and spike alerts (FR-17) depend on. `--fresh` regroups everything when the topics no longer fit.
 - **Providers:** main is Gemini Flash-Lite with thinking `high` for this one call. Backup is Groq `gpt-oss-120b` with reasoning `low`. No embeddings: the LLM alone handles about 100 names in one call.
 
@@ -29,5 +29,5 @@ Groq with its default reasoning returned empty answers 4 times. Groupings differ
 
 **Consequences:**
 - (+) Works for phones, cars and anything else.
-- (−) Groupings vary between runs and are sometimes debatable (for example "ac" under features). The mapping is therefore stored, printed for review and can be edited by hand.
+- (−) Groupings vary between runs and are sometimes debatable (for example "ac" under features). The mapping is therefore stored, printed for review and can be corrected with `--move`.
 - (−) New names can only join existing topics until `--fresh` is used. The command suggests this when there are more new names than known ones.

@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import Engine, select
 
 from launch_radar.db import DatabaseError, connect, require_up_to_date
-from launch_radar.db.models import Comment, Extraction, Product, Run, Transcript, Video
+from launch_radar.db.models import AspectScore, Comment, Extraction, Product, Run, Transcript, Video
 from launch_radar.db.store import Store, parse_time
 from launch_radar.preprocess import prepare_run
 from launch_radar.report import Card
@@ -257,6 +257,24 @@ def test_topic_map_is_replaced_and_keeps_its_order(store: Store) -> None:
     store.save_topic_map({**record, "topics": [], "other": ["old"]})
     store.save_topic_map(record)
     assert store.load_topic_map("Phone X") == record
+
+
+def test_scores_are_replaced_per_product(store: Store, built_db: Engine) -> None:
+    def score(day: str | None, positive: int, **extra: str) -> dict[str, Any]:
+        return {"date": day, "language": "en", "source": "comment", "group": "organic",
+                "positive": positive, "neutral": 0, "negative": 1, **extra}
+
+    store.save_scores("Phone X", [score("2026-10-14", 1, aspect="camera")], [score(None, 2)])
+    store.save_scores("Phone Y", [score("2026-10-14", 9, aspect="camera")], [])
+    store.save_scores("Phone X", [score("2026-10-15", 3, aspect="price")], [score(None, 4)])
+
+    found = [(r.aspect, r.day and r.day.isoformat(), r.sponsor_group, r.positive)
+             for r in rows(built_db, AspectScore)]
+    assert sorted(found, key=str) == [("camera", "2026-10-14", "organic", 9),
+                                      ("price", "2026-10-15", "organic", 3),
+                                      (None, None, "organic", 4)]
+    store.save_scores("Phone X", [], [])
+    assert len(rows(built_db, AspectScore)) == 1
 
 
 def test_cards_are_replaced_and_still_readable_as_cards(store: Store) -> None:
