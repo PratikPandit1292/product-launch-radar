@@ -17,6 +17,7 @@
     launch-radar db upgrade
     launch-radar db status
     launch-radar db import
+    launch-radar db backup
 
 Exit codes (the scheduler at M4 relies on them):
     0  the run finished (collect: the run file was written, or the product is outside its
@@ -31,6 +32,7 @@ Exit codes (the scheduler at M4 relies on them):
        (topics) no LLM answer could be used, or --move named something that does not exist,
        (report) every LLM provider ran out before the last card (the report is saved), or
        the database cannot be reached, is not up to date or refused the change,
+       (db backup) PostgreSQL's pg_dump failed,
        or (run) at least one product has to be tried again, or (schedule) Windows refused or
        the folder has no .env
     2  the command was used wrongly: no API key, an empty product name, (watch) no launch
@@ -74,6 +76,14 @@ from launch_radar.db import (
     require_up_to_date,
     status,
     upgrade,
+)
+from launch_radar.db.backup import (
+    BackupError,
+    Dump,
+    daily_backup,
+    list_backups,
+    make_backup,
+    pg_dump,
 )
 from launch_radar.db.importer import DEFAULT_DATA_DIR, Importer, ImportResult
 from launch_radar.db.store import NoDatabaseError, OpenStore, RunInfo, Store, open_store
@@ -293,13 +303,14 @@ def build_parser() -> argparse.ArgumentParser:
     db = commands.add_parser("db", help="set up or check the PostgreSQL database")
     db.add_argument(
         "action",
-        choices=("upgrade", "status", "import"),
+        choices=("upgrade", "status", "import", "backup"),
         help="upgrade: build the tables or bring them up to date; status: show version and "
-        "rows; import: copy the saved JSON files into the database (safe to repeat)",
+        "rows; import: copy the saved JSON files into the database (safe to repeat); backup: "
+        "save the whole database in data/backups (`launch-radar run` does it daily)",
     )
     db.add_argument(
         "--data", type=Path, default=DEFAULT_DATA_DIR, metavar="PATH",
-        help="import: the folder with the JSON files (default: data)",
+        help="import and backup: the data folder (default: data)",
     )
     return parser
 
@@ -413,6 +424,7 @@ def main(
     data_dir: Path = DEFAULT_DATA_DIR,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     task: WindowsTask | None = None,
+    dump: Dump = pg_dump,
 ) -> int:
     out = out or sys.stdout
     err = err or sys.stderr
@@ -421,7 +433,7 @@ def main(
     settings = load_settings()
     setup_logging(settings.log_level)
     if args.command == "db":
-        return run_db(args.action, settings, out, err, args.data)
+        return run_db(args.action, settings, out, err, args.data, clock(), dump)
     if args.command == "schedule":
         return run_schedule(args, task or WindowsTask(), data_dir, clock(), out, err)
     if args.command == "watch" and args.product is None:
@@ -456,7 +468,7 @@ def main(
             return Steps(*(step(field.name) for field in fields(Steps)))
 
         with _log_file(data_dir / "logs", clock()) as log:
-            return run_due(settings, steps, open_store, day, data_dir, clock,
+            return run_due(settings, steps, open_store, day, data_dir, clock, dump,
                            cast(TextIO, Tee(log, out)), cast(TextIO, Tee(log, err)))
     product = " ".join(args.product.split())
     if not product:
@@ -1114,10 +1126,30 @@ def show_due(
 
 def run_due(
     settings: Settings, steps: Callable[[TextIO, TextIO], Steps], open_store: OpenStore,
-    today: date, data_dir: Path, clock: Callable[[], datetime], out: TextIO, err: TextIO,
+    today: date, data_dir: Path, clock: Callable[[], datetime], dump: Dump,
+    out: TextIO, err: TextIO,
 ) -> int:
     def progress(line: str) -> None:
         print(line, file=out, flush=True)
+
+    def do_due(store: Store, interrupted: Callable[[], bool]) -> int:
+        due = due_products(store, today)
+        if not any(todo for _, _, todo in due):
+            progress("Nothing is due today.")
+        elif not settings.youtube_api_key:
+            print("Error: YOUTUBE_API_KEY is not set. Add it to .env (see .env.example)",
+                  file=err)
+            return EXIT_USAGE
+        elif not _llm_keys_ok(settings, err):
+            return EXIT_USAGE
+        failed = DailyRun(store, steps(out, err), progress=progress, clock=clock,
+                          interrupted=interrupted).run(due, today)
+        if interrupted():
+            raise KeyboardInterrupt
+        if failed:
+            print(f"Error: to be tried again: {', '.join(failed)}", file=err)
+            return EXIT_FAILED
+        return EXIT_OK
 
     def work(store: Store) -> int:
         with store.run_lock() as mine, _ctrl_c() as interrupted:
@@ -1125,24 +1157,17 @@ def run_due(
                 progress("Another run is still busy, so this one stops here.")
                 return EXIT_OK
             progress(f"Clean-up    : {clean_up(store, data_dir, clock())} old items deleted")
-            due = due_products(store, today)
-            if not any(todo for _, _, todo in due):
-                progress("Nothing is due today.")
-            elif not settings.youtube_api_key:
-                print("Error: YOUTUBE_API_KEY is not set. Add it to .env (see .env.example)",
-                      file=err)
-                return EXIT_USAGE
-            elif not _llm_keys_ok(settings, err):
-                return EXIT_USAGE
-            failed = DailyRun(store, steps(out, err), progress=progress, clock=clock,
-                              interrupted=interrupted).run(due, today)
-            if interrupted():
-                print("Stopped. The next run goes on from here.", file=err)
-                return EXIT_FAILED
-            if failed:
-                print(f"Error: to be tried again: {', '.join(failed)}", file=err)
-                return EXIT_FAILED
-            return EXIT_OK
+            code = do_due(store, interrupted)
+            # Also after a failure: what was done is worth keeping, and a failed backup does
+            # not undo it, so it does not change the exit code.
+            try:
+                backup = daily_backup(
+                    store, settings.database_url, data_dir / "backups", clock(), dump)
+            except (BackupError, DatabaseError) as exc:
+                print(f"Error: no backup was made, tried again at the next start: {exc}", file=err)
+            else:
+                progress(f"Backup      : {backup.path if backup else 'already made today'}")
+            return code
 
     try:
         return _with_store(settings, open_store, err, work)
@@ -1216,7 +1241,8 @@ def print_import_result(r: ImportResult, out: TextIO) -> None:
 
 
 def run_db(
-    action: str, settings: Settings, out: TextIO, err: TextIO, data_dir: Path = DEFAULT_DATA_DIR
+    action: str, settings: Settings, out: TextIO, err: TextIO, data_dir: Path, now: datetime,
+    dump: Dump,
 ) -> int:
     if not settings.database_url:
         print("Error: DATABASE_URL is not set. Add it to .env (see .env.example)", file=err)
@@ -1233,11 +1259,24 @@ def run_db(
                 return EXIT_USAGE
             require_up_to_date(engine)
             print_import_result(Importer(Store(engine), data_dir).run(), out)
+        if action == "backup":
+            require_up_to_date(engine)
+            made = make_backup(
+                Store(engine), settings.database_url, data_dir / "backups", now, dump)
+            print(f"Backup      : {made.path} ({made.size_mb:.1f} MB)", file=out)
+            if made.delete_at is not None:
+                print(f"Kept until  : {made.delete_at.astimezone():%Y-%m-%d} at most, when its "
+                      "oldest YouTube data is due (NFR-07)", file=out)
+            return EXIT_OK
         result = upgrade(engine) if action == "upgrade" else status(engine)
-    except DatabaseError as exc:
+    except (BackupError, DatabaseError) as exc:
         print(f"Error: {exc}", file=err)
         return EXIT_FAILED
     finally:
         engine.dispose()
     print_db_status(result, out)
+    backups = list_backups(data_dir / "backups")
+    last = f"{backups[0].made.astimezone():%Y-%m-%d %H:%M}, {len(backups)} kept" if backups else (
+        "none yet. Make one: launch-radar db backup")
+    print(f"Last backup : {last}", file=out)
     return EXIT_OK
