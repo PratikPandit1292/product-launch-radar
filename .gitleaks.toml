@@ -1,0 +1,38 @@
+# Secret scanning (NFR-05), run by the "secrets" job in .github/workflows/ci.yml.
+# Starts from the gitleaks default rules, which find old Google keys (AIza...) anywhere but
+# the other secrets of this project only next to a word like "key", or not at all.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "google-auth-key"
+description = "New-style Google API key (YouTube, Gemini)"
+regex = '''\bAQ\.[A-Za-z0-9_-]{30,}'''
+keywords = ["aq."]
+
+[[rules]]
+id = "groq-api-key"
+description = "Groq API key"
+regex = '''\bgsk_[A-Za-z0-9]{40,}'''
+keywords = ["gsk_"]
+
+[[rules]]
+id = "postgres-url-password"
+description = "Password inside a PostgreSQL address (DATABASE_URL)"
+# 12+ characters, so the short made-up passwords in the tests do not match.
+regex = '''postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:([^@/\s]{12,})@'''
+secretGroup = 1
+keywords = ["postgres"]
+
+[[rules.allowlists]]
+description = "The placeholder in .env.example"
+regexes = ['''^your-password$''']
+
+# Exact made-up values only, never a whole folder.
+[[allowlists]]
+description = "Fake keys in the client tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^tests/test_(gemini|groq)_client\.py$''']
+regexes = ['''^(AIza|gsk)_test_SECRET_key_123$''']

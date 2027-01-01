@@ -4,6 +4,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   checks:
     runs-on: ubuntu-latest
@@ -32,3 +35,28 @@ jobs:
       - run: ruff check .
       - run: mypy src
       - run: pytest
+
+  # NFR-05: no key may reach the repository. Scans every commit, so a secret that was added
+  # and deleted again is found too. Rules and the few allowed fakes: .gitleaks.toml.
+  secrets:
+    runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      # From gitleaks_<version>_checksums.txt of the same release; change both together.
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0  # the full history
+          persist-credentials: false
+      - name: Install gitleaks
+        working-directory: ${{ runner.temp }}
+        run: |
+          file="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "$file" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$file"
+          echo "$GITLEAKS_SHA256  $file" | sha256sum --check --strict
+          tar -xzf "$file" gitleaks
+      # --redact: a found secret is never printed in the public log.
+      - name: Scan the full history
+        run: '"$RUNNER_TEMP/gitleaks" git --redact --verbose --no-banner .'
