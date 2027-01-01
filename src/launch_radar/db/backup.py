@@ -52,7 +52,7 @@ class Backup:
         return self.path.stat().st_size / 1_000_000
 
 
-def _read_name(path: Path) -> Backup | None:
+def read_name(path: Path) -> Backup | None:
     found = _NAME.fullmatch(path.name)
     if found is None:
         return None
@@ -67,7 +67,7 @@ def _read_name(path: Path) -> Backup | None:
 
 def list_backups(folder: Path) -> list[Backup]:
     """Newest first. Files with any other name are not ours and are left alone."""
-    found = [backup for path in folder.glob("*.dump") if (backup := _read_name(path))]
+    found = [backup for path in folder.glob("*.dump") if (backup := read_name(path))]
     return sorted(found, key=lambda backup: backup.made, reverse=True)
 
 
@@ -75,14 +75,19 @@ def _made_today(backup: Backup, now: datetime) -> bool:
     return backup.made.astimezone().date() == now.astimezone().date()
 
 
-def purge_old_backups(folder: Path, now: datetime) -> int:
+def _same(path: Path, other: Path | None) -> bool:
+    return other is not None and path.resolve() == other.resolve()
+
+
+def purge_old_backups(folder: Path, now: datetime, spare: Path | None = None) -> int:
     """Delete the backups whose YouTube data is due, and unfinished ones. Returns how many.
 
     One made today stays until tomorrow, still within the 30 days. Otherwise, with data of
     nearly 29 days in the database, tonight's second start would delete the only backup.
     """
     old = [b.path for b in list_backups(folder)
-           if b.delete_at is not None and b.delete_at <= now and not _made_today(b, now)]
+           if b.delete_at is not None and b.delete_at <= now and not _made_today(b, now)
+           and not _same(b.path, spare)]
     old += folder.glob("*.tmp")
     for path in old:
         path.unlink()
@@ -90,9 +95,11 @@ def purge_old_backups(folder: Path, now: datetime) -> int:
 
 
 def make_backup(
-    store: BackupStore, url: str, folder: Path, now: datetime, dump: Dump
+    store: BackupStore, url: str, folder: Path, now: datetime, dump: Dump,
+    spare: Path | None = None,
 ) -> Backup:
-    """One new backup; then the due ones and all but the newest `KEEP_BACKUPS` go.
+    """One new backup; then the due ones and all but the newest `KEEP_BACKUPS` go, except
+    `spare`: the file that is about to be restored.
     Raises `BackupError` or `DatabaseError`."""
     store.purge(now, DAILY_DAYS)  # what is due already must not get into a new file
     oldest = store.oldest_youtube_data()
@@ -107,9 +114,10 @@ def make_backup(
             os.replace(unfinished, path)
         finally:
             unfinished.unlink(missing_ok=True)
-        purge_old_backups(folder, now)
+        purge_old_backups(folder, now, spare)
         for extra in list_backups(folder)[KEEP_BACKUPS:]:
-            extra.path.unlink()
+            if not _same(extra.path, spare):
+                extra.path.unlink()
     except OSError as exc:
         raise BackupError(f"could not write in {folder} ({type(exc).__name__})") from None
     return Backup(path, now, delete_at)
@@ -154,7 +162,8 @@ def connection_for(url: str) -> tuple[str, dict[str, str]]:
     return address.render_as_string(hide_password=False), env
 
 
-def run_program(command: list[str], env: dict[str, str]) -> None:
+def run_program(command: list[str], env: dict[str, str] | None = None) -> str:
+    """What the program printed. Raises `BackupError` with its own first error line."""
     name = Path(command[0]).stem
     try:
         done = subprocess.run(
@@ -166,7 +175,15 @@ def run_program(command: list[str], env: dict[str, str]) -> None:
         raise BackupError(f"{name} could not run ({type(exc).__name__})") from None
     if done.returncode != 0:
         lines = [line.strip() for line in done.stderr.splitlines() if line.strip()]
-        raise BackupError(lines[0] if lines else f"{name} failed without a reason")
+        errors = [line for line in lines if re.search(r"(?i)\b(error|fatal):", line)]
+        raise BackupError(next(iter(errors or lines), f"{name} failed without a reason"))
+    return done.stdout
+
+
+def read_whole(path: Path) -> None:
+    """Unpack the whole backup into nothing. Its table of contents alone (`--list`) is at the
+    start, so that would not notice a file that was cut off."""
+    run_program([find_program("pg_restore"), f"--file={os.devnull}", str(path)])
 
 
 def pg_dump(url: str, path: Path) -> None:
@@ -176,5 +193,4 @@ def pg_dump(url: str, path: Path) -> None:
         raise BackupError(str(exc)) from None
     run_program([find_program("pg_dump"), "--format=custom", "--no-owner", "--no-privileges",
                  "--no-password", f"--file={path}", f"--dbname={address}"], env)
-    # Reading its table of contents finds a cut-off or damaged start of the file.
-    run_program([find_program("pg_restore"), "--list", str(path)], env)
+    read_whole(path)

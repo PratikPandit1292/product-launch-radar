@@ -2,6 +2,8 @@
 
     launch-radar db upgrade    # build the tables, or bring them up to date
     launch-radar db status     # which database, which version, how many rows
+    launch-radar db backup     # save everything in data/backups (db/backup.py)
+    launch-radar db restore    # bring a backup back (db/restore.py)
     launch-radar db import     # copy the JSON files from before M4 (db/importer.py)
 
 The address comes from `DATABASE_URL` in `.env`. It holds a password, so every address that is
@@ -92,10 +94,19 @@ def alembic_config(connection: Connection) -> Config:
     return config
 
 
-def _latest() -> str:
+def _scripts() -> ScriptDirectory:
     config = Config()
     config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
-    return ScriptDirectory.from_config(config).get_current_head() or ""
+    return ScriptDirectory.from_config(config)
+
+
+def _latest() -> str:
+    return _scripts().get_current_head() or ""
+
+
+def known_versions() -> set[str]:
+    """Every table version this code can work with or bring up to date."""
+    return {script.revision for script in _scripts().walk_revisions()}
 
 
 @dataclass(frozen=True)
