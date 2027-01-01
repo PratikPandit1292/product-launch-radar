@@ -17,6 +17,7 @@ SEARCH_METHOD = "search.list"
 UNIT_COSTS: dict[str, int] = {
     "videos.list": 1,
     "commentThreads.list": 1,
+    "comments.list": 1,
 }
 
 # Internal limits, kept below YouTube's defaults (100 searches, 10,000 units) as a margin.

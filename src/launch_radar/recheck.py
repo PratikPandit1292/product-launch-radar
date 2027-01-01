@@ -39,12 +39,14 @@ from launch_radar.compare import DEFAULT_EVAL_DIR
 from launch_radar.evaluate import (
     DEFAULT_LABELS,
     FOLDER_PREFIX,
+    REFRESH_FOLDER,
     SKIP,
     GoldComment,
     Scores,
     UsageError,
     find_texts,
     load_gold,
+    purge_old_refreshes,
     score,
 )
 from launch_radar.goldset import (
@@ -79,21 +81,31 @@ def first_labels(path: Path) -> dict[str, str]:
 
 
 def make(
-    labels_path: Path, runs_dir: Path, sheet_dir: Path, now: datetime, *, force: bool = False
+    labels_path: Path,
+    runs_dir: Path,
+    sheet_dir: Path,
+    now: datetime,
+    *,
+    refresh_dir: Path,
+    force: bool = False,
 ) -> tuple[int, list[GoldComment]]:
     """Write the re-check sheet. Returns how many rows it has and the comments whose text
     was not found (they keep their label)."""
     sheet = sheet_dir / "comments.csv"
     purge_old_sheets(sheet_dir, now)
+    purge_old_refreshes(refresh_dir, now)
     if not force and sheet_has_labels(sheet):
         raise UsageError(
             f"{sheet} already has labels in it. Run 'save' first, or add --force to start "
             "again (your labels in the sheet are lost)"
         )
     gold = load_gold(labels_path)
-    items, missing = find_texts(gold, runs_dir)
+    items, missing = find_texts(gold, runs_dir, refresh_dir)
     if not items:
-        raise UsageError(f"none of the answer key's comments are in the run files in {runs_dir}")
+        raise UsageError(
+            f"none of the answer key's comments are in the run files in {runs_dir}. Fetch "
+            "them again with: python -m launch_radar.refresh"
+        )
     order = sorted(items, key=lambda i: i.gold.comment_id)
     random.Random(SEED).shuffle(order)
     write_csv(
@@ -271,7 +283,10 @@ def main(
 
     try:
         if args.command == "make":
-            count, missing = make(labels_path, runs_dir, sheet_dir, clock(), force=args.force)
+            count, missing = make(
+                labels_path, runs_dir, sheet_dir, clock(),
+                refresh_dir=eval_dir / REFRESH_FOLDER, force=args.force,
+            )
             print(f"Comments : {count} to re-check (new order, no old labels)", file=out)
             if missing:
                 print(f"Note     : {len(missing)} not found in the run files; they keep "

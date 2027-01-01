@@ -28,6 +28,12 @@ def test_search_and_units_are_counted_separately() -> None:
     assert tracker.calls == {"search.list": 1, "videos.list": 1, "commentThreads.list": 1}
 
 
+def test_comments_by_id_cost_one_unit() -> None:
+    tracker = QuotaTracker()
+    tracker.charge("comments.list")
+    assert tracker.units_used == 1
+
+
 def test_search_limit_is_enforced_without_recording() -> None:
     tracker = QuotaTracker(search_limit=1)
     tracker.charge("search.list")

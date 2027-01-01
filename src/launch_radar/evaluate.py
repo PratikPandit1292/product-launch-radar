@@ -7,7 +7,8 @@ Run by hand (it spends a few free LLM calls, about 2 per candidate):
 
 The answer key is `eval/labels/comments.csv` (IDs and labels only). The comment text is
 looked up again in the run files by comment ID, with the same preparation the answer key
-was made from (`preprocess.prepare_run`). Comments labelled "skip" are not scored.
+was made from (`preprocess.prepare_run`), and in the files of `launch_radar.refresh`, which
+fetches the texts again after the 30-day deletion. Comments labelled "skip" are not scored.
 
 Each candidate labels the same comments with the normal `CommentClassifier` (prompt
 `--prompt`, default `COMMENT_PROMPT_VERSION`), in batches per product, with the product
@@ -39,11 +40,12 @@ import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from launch_radar import prompts
+from launch_radar.cache import RETENTION_DAYS
 from launch_radar.collector import DEFAULT_RUNS_DIR, slugify
 from launch_radar.comments import (
     BATCH_SIZE,
@@ -55,10 +57,11 @@ from launch_radar.compare import DEFAULT_EVAL_DIR, FOLDER_TIME_FORMAT, purge_old
 from launch_radar.config import Settings
 from launch_radar.extract import ProviderChoice, make_client
 from launch_radar.llm import LLMClient, LLMError, ProviderAuthError, ProviderExhaustedError
-from launch_radar.preprocess import HINDI_LANGUAGES, prepare_run
+from launch_radar.preprocess import HINDI_LANGUAGES, clean_text, prepare_run
 
 DEFAULT_LABELS = Path("eval/labels/comments.csv")
 FOLDER_PREFIX = "accuracy-"
+REFRESH_FOLDER = "refresh"  # inside the eval folder, written by launch_radar.refresh
 SENTIMENTS = ("positive", "neutral", "negative")
 SKIP = "skip"
 OVERALL_BAR = 0.80  # NFR-10
@@ -117,25 +120,67 @@ def load_gold(path: Path) -> list[GoldComment]:
     return gold
 
 
+def all_texts(run: dict[str, Any]) -> dict[str, str]:
+    """Comment ID -> cleaned text for every comment in a run file, with none left out for
+    its language or merged as a copy (unlike `prepare_run`)."""
+    texts: dict[str, str] = {}
+    for video in run["videos"]:
+        for comment in video["comments"]["comments"]:
+            text = clean_text(str(comment["text"]))
+            if text:
+                texts[str(comment["comment_id"])] = text
+    return texts
+
+
+def purge_old_refreshes(refresh_dir: Path, now: datetime, days: int = RETENTION_DAYS) -> int:
+    """Delete refreshed files fetched more than `days` ago, and unusable ones (NFR-07).
+    Returns how many."""
+    cutoff = now - timedelta(days=days)
+    deleted = 0
+    for path in refresh_dir.glob("*/*.json*"):
+        try:
+            if path.suffix == ".tmp":
+                raise ValueError("leftover from an interrupted write")
+            record = json.loads(path.read_text(encoding="utf-8"))
+            expired = datetime.fromisoformat(record["summary"]["started_at"]) < cutoff
+        except (OSError, ValueError, KeyError, TypeError):
+            expired = True  # unusable, and may still hold YouTube data
+        if expired:
+            path.unlink()
+            deleted += 1
+    return deleted
+
+
 def find_texts(
-    gold: Sequence[GoldComment], runs_dir: Path
+    gold: Sequence[GoldComment], runs_dir: Path, refresh_dir: Path | None = None
 ) -> tuple[list[GoldItem], list[GoldComment]]:
-    """The prepared text of each answer-key comment, from the product's run files (newest
-    first). Returns the comments found (answer-key order) and the ones not found."""
+    """The prepared text of each answer-key comment, from the product's run files and the
+    files of `launch_radar.refresh`, newest first whichever folder they are in. Returns the
+    comments found (answer-key order) and the ones not found.
+
+    Every comment in a refreshed file was asked for by ID, so its text is only cleaned:
+    `prepare_run` could drop one whose language is now judged differently, or merge two."""
     texts: dict[str, str] = {}
     for product in sorted({g.product for g in gold}):
         wanted = {g.comment_id for g in gold if g.product == product}
-        for path in sorted((runs_dir / slugify(product)).glob("*.json"), reverse=True):
+        paths = [(path, False) for path in (runs_dir / slugify(product)).glob("*.json")]
+        if refresh_dir is not None:
+            paths += [(path, True) for path in (refresh_dir / slugify(product)).glob("*.json")]
+        # Both kinds of file are named after their start time, so names sort by age.
+        for path, refreshed in sorted(paths, key=lambda p: (p[0].name, p[1]), reverse=True):
             if wanted <= texts.keys():
                 break
             try:
                 run = json.loads(path.read_text(encoding="utf-8"))
-                prepared = prepare_run(run).comments
+                if refreshed:
+                    prepared = all_texts(run)
+                else:
+                    prepared = {c.comment_id: c.text for c in prepare_run(run).comments}
             except (OSError, ValueError, KeyError, AttributeError, TypeError):
                 continue  # not a readable run file: try the next one
-            for comment in prepared:
-                if comment.comment_id in wanted and comment.comment_id not in texts:
-                    texts[comment.comment_id] = comment.text
+            for comment_id, text in prepared.items():
+                if comment_id in wanted:
+                    texts.setdefault(comment_id, text)
     found = [GoldItem(g, texts[g.comment_id]) for g in gold if g.comment_id in texts]
     missing = [g for g in gold if g.comment_id not in texts]
     return found, missing
@@ -580,14 +625,18 @@ def main(
     now = clock()
     for folder in purge_old_evals(args.out, now, prefix=FOLDER_PREFIX):
         out(f"Deleted old accuracy folder {folder}")
+    refresh_dir = args.out / REFRESH_FOLDER
+    purge_old_refreshes(refresh_dir, now)
     scored = [g for g in gold if g.label != SKIP]
-    items, missing = find_texts(scored, args.runs)
+    items, missing = find_texts(scored, args.runs, refresh_dir)
     counts = Counter(g.label for g in gold)
     out(f"Answer key: {len(gold)} comments ({counts[SKIP]} skip), {len(items)} to score")
     if missing:
-        out(f"Note: {len(missing)} comment(s) not found in {args.runs} (run files expired?)")
+        out(f"Note: {len(missing)} comment(s) not found in {args.runs} (run files expired?). "
+            "Fetch them again with: python -m launch_radar.refresh")
     if not items:
-        out(f"Error: none of the answer key's comments are in the run files in {args.runs}")
+        out(f"Error: none of the answer key's comments are in the run files in {args.runs}. "
+            "Fetch them again with: python -m launch_radar.refresh")
         return 2
 
     results = []

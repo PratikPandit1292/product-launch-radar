@@ -356,3 +356,111 @@ def test_error_messages_do_not_contain_the_key(status: int) -> None:
         _recording_client([], status).search_videos("phone")
     assert SECRET not in str(caught.value)
     assert SECRET not in repr(caught.value)
+
+
+# --- comments by ID ------------------------------------------------------------------
+
+
+def _by_id(comment_id: str, text: str = "Great camera") -> dict[str, Any]:
+    return {
+        "id": comment_id,
+        "snippet": {
+            "textDisplay": text,
+            "likeCount": 3,
+            "publishedAt": "2026-09-21T08:00:00Z",
+            "updatedAt": "2026-09-22T08:00:00Z",
+            "authorDisplayName": "Some Person",
+        },
+    }
+
+
+def _by_id_client(
+    quota: QuotaTracker,
+    requested: list[list[str]],
+    gone: frozenset[str] = frozenset(),
+    strict: bool = False,
+) -> YouTubeClient:
+    """Answers /comments. Missing IDs are left out or, if `strict`, give a 404."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/comments")
+        ids = request.url.params["id"].split(",")
+        requested.append(ids)
+        assert quota.units_used == len(requested)  # charged before the request
+        if strict and gone & set(ids):
+            return _error(404, "commentNotFound")
+        return httpx.Response(200, json={"items": [_by_id(i) for i in ids if i not in gone]})
+
+    return _mock_client(handler, quota)
+
+
+def test_comments_by_id_maps_fields_and_never_asks_for_the_author() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"items": [_by_id("c1")]})
+
+    found = _mock_client(handler, QuotaTracker()).get_comments_by_id({"c1": "vid"})
+    assert found.comments == [Comment("c1", "vid", "Great camera", 3, "2026-09-21T08:00:00Z")]
+    assert found.updated_at == {"c1": "2026-09-22T08:00:00Z"}
+    assert found.failed == []
+    assert "Some Person" not in repr(found)
+    params = seen[0].url.params
+    assert params["textFormat"] == "plainText"
+    assert params["fields"].startswith("items(") and "author" not in params["fields"]
+    assert "maxResults" not in params  # not allowed together with id
+
+
+def test_comments_by_id_sends_batches_of_fifty() -> None:
+    quota, requested = QuotaTracker(), list[list[str]]()
+    ids = {f"c{i}": "vid" for i in range(120)}
+    found = _by_id_client(quota, requested, frozenset({"c7"})).get_comments_by_id(ids)
+    assert [len(batch) for batch in requested] == [50, 50, 20]
+    assert quota.calls == {"comments.list": 3}
+    assert len(found.comments) == 119 and found.failed == []
+
+
+def test_comments_by_id_halves_a_batch_rejected_for_a_deleted_comment() -> None:
+    quota, requested = QuotaTracker(), list[list[str]]()
+    ids = {f"c{i}": "vid" for i in range(8)}
+    client = _by_id_client(quota, requested, frozenset({"c5"}), strict=True)
+    found = client.get_comments_by_id(ids)
+    assert [c.comment_id for c in found.comments] == [f"c{i}" for i in range(8) if i != 5]
+    assert found.failed == []
+    assert quota.units_used == len(requested) == 7
+
+
+def test_comments_by_id_failed_batch_does_not_stop_the_rest() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        ids = request.url.params["id"].split(",")
+        if "c0" in ids:
+            return httpx.Response(503)
+        if "c50" in ids:
+            raise httpx.ConnectTimeout("slow", request=request)
+        return httpx.Response(200, json={"items": [_by_id(i) for i in ids]})
+
+    ids = {f"c{i}": "vid" for i in range(101)}
+    found = _mock_client(handler, QuotaTracker()).get_comments_by_id(ids)
+    assert [c.comment_id for c in found.comments] == ["c100"]
+    assert found.failed == [f"c{i}" for i in range(100)]
+
+
+def test_comments_by_id_skips_unparseable_items() -> None:
+    items = [{"id": "c1", "snippet": {}}, _by_id("unknown"), _by_id("c2"), "nonsense"]
+    client = _mock_client(
+        lambda _r: httpx.Response(200, json={"items": items}), QuotaTracker()
+    )
+    found = client.get_comments_by_id({"c1": "vid", "c2": "vid"})
+    assert [c.comment_id for c in found.comments] == ["c2"]
+    assert found.failed == ["c1"]
+
+
+def test_comments_by_id_raises_for_a_bad_key_and_stops_without_quota() -> None:
+    client = _mock_client(lambda _r: _error(400, "keyInvalid"), QuotaTracker())
+    with pytest.raises(httpx.HTTPStatusError):
+        client.get_comments_by_id({"c1": "vid"})
+    requested: list[list[str]] = []
+    with pytest.raises(QuotaExceededError):
+        _by_id_client(QuotaTracker(unit_limit=0), requested).get_comments_by_id({"c1": "v"})
+    assert requested == []
