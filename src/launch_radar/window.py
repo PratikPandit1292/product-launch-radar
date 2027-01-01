@@ -7,10 +7,11 @@ are the laptop's own calendar days, because a launch date is one too.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Literal
 
 WINDOW_DAYS = 28
+EARLY_DAYS = 7  # many reviews come out just before the launch, so they count too
 
 Phase = Literal["upcoming", "open", "over"]
 
@@ -32,6 +33,10 @@ class Window:
     def day(self, today: date) -> int:
         """Which day of the window it is: 1 on the launch date."""
         return (today - self.start).days + 1
+
+    def videos_from(self) -> datetime:
+        """Videos published from this moment on belong to the launch."""
+        return datetime.combine(self.start - timedelta(days=EARLY_DAYS), time.min).astimezone()
 
 
 @dataclass(frozen=True)

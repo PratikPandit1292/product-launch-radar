@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import httpx
@@ -151,14 +152,19 @@ class YouTubeClient:
             headers={API_KEY_HEADER: self._api_key},
         )
 
-    def search_videos(self, query: str, max_results: int = 20) -> list[VideoHit]:
+    def search_videos(
+        self, query: str, max_results: int = 20, published_after: datetime | None = None
+    ) -> list[VideoHit]:
+        """One search.list call, optionally only for videos published after a moment."""
         if not 1 <= max_results <= MAX_RESULTS_PER_PAGE:
             raise ValueError(f"max_results must be 1 to {MAX_RESULTS_PER_PAGE}")
         self._quota.charge("search.list")
-        response = self._get(
-            "search",
-            {"part": "snippet", "q": query, "type": "video", "maxResults": max_results},
-        )
+        params: dict[str, str | int] = {
+            "part": "snippet", "q": query, "type": "video", "maxResults": max_results}
+        if published_after is not None:
+            params["publishedAfter"] = published_after.astimezone(UTC).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+        response = self._get("search", params)
         response.raise_for_status()
         items = response.json().get("items", [])
         return [
@@ -200,9 +206,10 @@ class YouTubeClient:
         return details
 
     def get_comments(
-        self, video_id: str, max_results: int = MAX_COMMENTS_PER_VIDEO
+        self, video_id: str, max_results: int = MAX_COMMENTS_PER_VIDEO, *,
+        newest_first: bool = False,
     ) -> CommentsResult:
-        """Fetch a video's top comments with one commentThreads.list call (1 unit).
+        """Fetch a video's top (or newest) comments with one commentThreads.list call (1 unit).
 
         Comments turned off, a missing video, a server error or a timeout give a status
         instead of an exception, so one video never stops a run (NFR-04). Other errors,
@@ -218,7 +225,7 @@ class YouTubeClient:
                     "part": "snippet",
                     "videoId": video_id,
                     "maxResults": max_results,
-                    "order": "relevance",
+                    "order": "time" if newest_first else "relevance",
                     "textFormat": "plainText",
                 },
             )

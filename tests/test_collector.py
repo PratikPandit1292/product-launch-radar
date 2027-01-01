@@ -11,14 +11,23 @@ import pytest
 from sqlalchemy import Engine, select
 
 from launch_radar.cache import JsonCache
-from launch_radar.collector import Collector, RunStore, failure_reason, grade, slugify
+from launch_radar.collector import (
+    Collector,
+    Plan,
+    RunStore,
+    failure_reason,
+    grade,
+    most_active,
+    slugify,
+)
 from launch_radar.db import DatabaseError
 from launch_radar.db.models import Comment as CommentRow
 from launch_radar.db.models import Transcript as TranscriptRow
-from launch_radar.db.store import FetchTimes, Store
+from launch_radar.db.store import FetchTimes, KnownVideo, Progress, Store
 from launch_radar.quota import QuotaExceededError, QuotaTracker
 from launch_radar.transcripts import Transcript, TranscriptResult, TranscriptStatus
-from launch_radar.youtube import CommentsResult, CommentsStatus, YouTubeClient
+from launch_radar.window import Window
+from launch_radar.youtube import CommentsResult, CommentsStatus, VideoDetails, YouTubeClient
 
 START = datetime(2026, 12, 14, 10, 30, tzinfo=UTC)
 
@@ -39,11 +48,13 @@ class World:
 
     videos: list[FakeVideo]
     requests: list[str] = field(default_factory=list)
+    params: list[dict[str, str]] = field(default_factory=list)  # of each request
     transcript_calls: list[str] = field(default_factory=list)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.rsplit("/", 1)[-1]
         self.requests.append(path)
+        self.params.append(dict(request.url.params))
         if path == "search":
             items = [
                 {
@@ -148,6 +159,9 @@ class FakeStore:
         if self.fail_on == "purge":
             raise DatabaseError("database is down")
         self.history.append(("failed", reason, search_calls, units))
+
+    def load_progress(self, product: str, videos_from: datetime) -> Progress:
+        return Progress(None, {})
 
     def save_run(self, record: dict[str, Any], fetched: FetchTimes) -> None:
         if self.fail_on == "save":
@@ -532,6 +546,91 @@ def test_collected_runs_come_back_from_the_real_database(tmp_path: Path, built_d
         times = [*connection.scalars(select(CommentRow.fetched_at)),
                  *connection.scalars(select(TranscriptRow.fetched_at))]
     assert times == [START] * 4  # 2 comments, 2 transcripts: not the second run's time
+
+
+# --- monitoring runs (FR-06) --------------------------------------------------------
+
+WINDOW = Window.from_launch(START.date() - timedelta(days=10))
+
+
+def searches_after(world: World) -> set[str]:
+    return {p["publishedAfter"] for p in world.params if "q" in p}
+
+
+def comment_requests(world: World) -> dict[str, str]:
+    """Video ID -> order of every comment request."""
+    return {p["videoId"]: p["order"] for p in world.params if "videoId" in p}
+
+
+def test_a_monitoring_run_fetches_only_what_is_new(tmp_path: Path, built_db: Engine) -> None:
+    store = Store(built_db)
+    store.watch_product("Phone", WINDOW)
+    quiet, busy, unlucky, late = (FakeVideo(i) for i in ids(4))
+    unlucky.comments, unlucky.transcript = "500", "blocked"
+    s = make(tmp_path, quiet, busy, unlucky, store=store)
+
+    first = s.collector.collect("Phone", [], WINDOW)
+    early = WINDOW.videos_from().astimezone(UTC)
+    assert searches_after(s.world) == {early.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    assert set(comment_requests(s.world).values()) == {"relevance"}
+    assert first.summary.counts["videos_new"] == 3
+
+    s.world.params.clear()
+    s.world.transcript_calls.clear()
+    s.world.videos.append(late)
+    busy.comment_count, unlucky.comments, unlucky.transcript = 9, "ok", "ok"
+    s.clock.now = START + timedelta(days=3)
+    second = s.collector.collect("Phone", [], WINDOW)
+
+    assert searches_after(s.world) == {"2026-12-12T10:30:00Z"}  # 2 days of overlap
+    assert comment_requests(s.world) == {
+        late.video_id: "relevance", busy.video_id: "time", unlucky.video_id: "relevance"}
+    assert s.world.transcript_calls == [late.video_id, unlucky.video_id]  # new ones first
+    counts = second.summary.counts
+    assert (counts["videos_new"], counts["videos_refreshed"], counts["videos_tried_again"]) == (
+        1, 1, 1)
+    assert [v.details.video_id for v in second.videos] == [
+        late.video_id, busy.video_id, unlucky.video_id]
+
+    # The analysis still sees every video of the launch, this run's first.
+    back = store.load_run("Phone")
+    assert back is not None
+    assert [v["details"]["video_id"] for v in back["videos"]] == [
+        late.video_id, busy.video_id, unlucky.video_id, quiet.video_id]
+    assert {v["data_quality"] for v in back["videos"]} == {"full"}
+
+    s.world.params.clear()
+    s.clock.now = START + timedelta(days=4)
+    third = s.collector.collect("Phone", [], WINDOW)  # nothing happened since
+    assert third.videos == [] and comment_requests(s.world) == {}
+
+
+def test_a_failed_run_does_not_move_the_search_start(tmp_path: Path, built_db: Engine) -> None:
+    store = Store(built_db)
+    s = make(tmp_path, FakeVideo(ids(1)[0]), store=store)
+    s.collector.collect("Phone")  # a one-time look before `watch` is not a monitoring run
+    store.watch_product("Phone", WINDOW)
+    later = START + timedelta(days=1)
+    store.start_run("Phone", later, search_calls=4, units=51)
+    store.fail_run("Phone", later, later, "no connection", search_calls=0, units=0)
+    progress = store.load_progress("Phone", WINDOW.videos_from())
+    assert progress.last_run is None
+    assert list(progress.videos) == ids(1)
+    assert store.load_progress("Phone", START).videos == {}  # published before that
+
+
+def test_most_active_are_the_15_that_gained_the_most() -> None:
+    known = {v: KnownVideo(10, False, False) for v in ids(20)}
+    details = [VideoDetails(v, "", "", "", "", 0, 0, 0, 10 + n) for n, v in enumerate(ids(20))]
+    assert most_active(details, known) == list(reversed(ids(20)))[:15]
+    still = [VideoDetails(ids(20)[3], "", "", "", "", 0, 0, 0, None)]
+    assert most_active(still, known) == []
+
+
+def test_the_planned_quota_covers_known_videos_too() -> None:
+    assert Plan(4).units == 51
+    known = {v: KnownVideo(0, n < 2, False) for n, v in enumerate(ids(60))}
+    assert Plan(4, True, START, known).units == 3 + 50 + 15 + 2
 
 
 # --- small helpers -------------------------------------------------------------

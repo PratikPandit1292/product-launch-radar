@@ -87,6 +87,27 @@ def _quality(comments_status: str, has_transcript: bool) -> str:
     return ("metadata_only", "partial", "full")[parts]
 
 
+# Runs of a watched product inside its window; the collector marks them in the counts.
+_MONITORING = Run.stats["counts"]["monitoring_run"].as_integer() == 1
+
+
+@dataclass(frozen=True)
+class KnownVideo:
+    """What an incremental run needs to know about a video it already has (FR-06)."""
+
+    comment_count: int
+    comments_failed: bool
+    transcript_failed: bool
+
+
+@dataclass(frozen=True)
+class Progress:
+    """How far the monitoring of a product has come."""
+
+    last_run: datetime | None  # the start of its newest good monitoring run
+    videos: dict[str, KnownVideo]
+
+
 @dataclass(frozen=True)
 class RunInfo:
     """One line of the run history. A `running` run that is long over was killed."""
@@ -217,6 +238,25 @@ class Store:
                     str(row.stats.get("error", "")))
             for row in rows
         ]
+
+    def load_progress(self, product: str, videos_from: datetime) -> Progress:
+        """The newest good monitoring run, and the saved videos published from then on. A
+        one-time look from before `watch` does not count as a run."""
+        slug = slugify(product)
+        with self._begin() as db:
+            last = db.scalar(
+                select(func.max(Run.started_at)).join(Product, Product.id == Run.product_id)
+                .where(Product.slug == slug, Run.status == "ok", _MONITORING))
+            videos = db.execute(
+                select(Video.video_id, Video.comment_count, Video.comments_status,
+                       Video.transcript_status)
+                .join(Product, Product.id == Video.product_id)
+                .where(Product.slug == slug, Video.published_at >= videos_from)
+            ).all()
+        return Progress(last, {
+            v.video_id: KnownVideo(v.comment_count or 0, v.comments_status == "error",
+                                   v.transcript_status in ("blocked", "error"))
+            for v in videos})
 
     # --- runs: videos, transcripts, comments ----------------------------------
 
@@ -364,11 +404,15 @@ class Store:
 
     def load_run(self, product: str) -> Record | None:
         """The product's newest run in the run file's shape, videos in search order, or None.
-        Videos that were purged since are left out."""
+        Videos that were purged since are left out.
+
+        A monitoring run only holds what was new that day, so the other videos of the launch
+        follow it: work an earlier day could not finish is then still found."""
         with self._begin() as db:
             run = db.execute(
                 select(Run.started_at, Run.finished_at, Run.stats, Run.search_calls_used,
-                       Run.units_used, Run.product_id, Product.name)
+                       Run.units_used, Run.product_id, Product.name, Product.window_start,
+                       Product.window_end, _MONITORING.label("monitoring"))
                 .join(Product, Product.id == Run.product_id)
                 .where(Product.slug == slugify(product), Run.status == "ok")
                 .order_by(Run.started_at.desc()).limit(1)
@@ -376,6 +420,13 @@ class Store:
             if run is None:
                 return None
             order = [str(v) for v in run.stats.get("video_ids", [])]
+            if run.monitoring and run.window_start is not None:
+                window = Window(run.window_start, run.window_end)
+                order += db.scalars(
+                    select(Video.video_id)
+                    .where(Video.product_id == run.product_id, Video.video_id.not_in(order),
+                           Video.published_at >= window.videos_from())
+                    .order_by(Video.published_at.desc(), Video.video_id)).all()
             videos = db.execute(select(Video.__table__).where(
                 Video.product_id == run.product_id, Video.video_id.in_(order))).all()
             refs = [v.id for v in videos]

@@ -6,6 +6,10 @@ each video, write `data/runs/<product>/<timestamp>.json`, then save the same rec
 database. One failing video never stops the run (FR-07, NFR-04): it gets a status and a
 lower data_quality grade.
 
+For a watched product (FR-06), the first run searches from 7 days before the launch. Later
+runs search only for videos published since the last good run, fetch the newest comments of the
+15 known videos that gained the most, and try failed comments and transcripts again.
+
 The clean-up uses the database before any quota is spent, so a run stops for free when the
 database is down. The run file is written first, so if only the database save fails, what was
 collected is kept and `launch-radar db import` can copy it in later.
@@ -23,7 +27,7 @@ import os
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -32,11 +36,12 @@ import httpx
 
 from launch_radar.cache import RETENTION_DAYS, JsonCache, fetch_times
 from launch_radar.db import DatabaseError
-from launch_radar.db.store import FetchTimes
+from launch_radar.db.store import FetchTimes, KnownVideo, Progress
 from launch_radar.naming import slugify as slugify  # re-exported for the other steps
 from launch_radar.quota import QuotaExceededError
 from launch_radar.search import MAX_VIDEOS, build_queries, collect_videos
 from launch_radar.transcripts import TranscriptProvider, TranscriptResult
+from launch_radar.window import Window
 from launch_radar.youtube import (
     MAX_RESULTS_PER_PAGE,
     CommentsResult,
@@ -51,6 +56,9 @@ RUN_SCHEMA_VERSION = 1
 PURGED = "purged"  # the status of a part removed from a run file by the 30-day deletion
 DEFAULT_RUNS_DIR = Path("data/runs")
 TRANSCRIPT_PAUSE_S = 1.0  # between real transcript requests, to look less like a bot (R1)
+MAX_REFRESHED = 15  # known videos whose comments are fetched again in a run (FR-06, D12)
+# Search again over the last days: YouTube lists some videos late. Known ones are left out.
+SEARCH_OVERLAP = timedelta(days=2)
 MAX_CONSECUTIVE_BLOCKS = 3  # stop asking for transcripts after this many blocks in a row
 
 DataQuality = Literal["full", "partial", "metadata_only"]
@@ -98,6 +106,8 @@ class RunStore(Protocol):
         search_calls: int, units: int,
     ) -> None: ...
 
+    def load_progress(self, product: str, videos_from: datetime) -> Progress: ...
+
     def save_run(self, record: dict[str, Any], fetched: FetchTimes) -> None: ...
 
     def purge(self, now: datetime) -> dict[str, int]: ...
@@ -112,6 +122,31 @@ def grade(comments: CommentsResult, transcript: TranscriptResult) -> DataQuality
     if have_comments or have_transcript:
         return "partial"
     return "metadata_only"
+
+
+@dataclass(frozen=True)
+class Plan:
+    """What a run will look for, and the most quota that can take (NFR-03)."""
+
+    queries: int
+    monitoring: bool = False
+    published_after: datetime | None = None
+    known: dict[str, KnownVideo] = field(default_factory=dict)
+
+    @property
+    def units(self) -> int:
+        """Details of new and known videos, then one comment request per video that gets one."""
+        details = -(-(MAX_VIDEOS + len(self.known)) // MAX_RESULTS_PER_PAGE)
+        failed = sum(v.comments_failed for v in self.known.values())
+        return details + MAX_VIDEOS + min(len(self.known), MAX_REFRESHED + failed)
+
+
+def most_active(details: Iterable[VideoDetails], known: dict[str, KnownVideo]) -> list[str]:
+    """The known videos that gained the most comments since they were last saved, at most 15."""
+    gained = {d.video_id: (d.comment_count or 0) - known[d.video_id].comment_count
+              for d in details if d.video_id in known}
+    ranked = sorted((v for v, n in gained.items() if n > 0), key=lambda v: (-gained[v], v))
+    return ranked[:MAX_REFRESHED]
 
 
 def failure_reason(exc: BaseException) -> str:
@@ -156,18 +191,31 @@ class Collector:
         self._pause_s = pause_s
         self._store = store
 
-    def collect(self, product_name: str, keywords: Iterable[str] = ()) -> RunResult:
-        """One run. Raises what stopped it, after writing that down in the run history."""
+    def collect(
+        self, product_name: str, keywords: Iterable[str] = (), window: Window | None = None
+    ) -> RunResult:
+        """One run; with a window, a monitoring run (FR-06). Raises what stopped it, after
+        writing that down in the run history."""
         keywords = list(keywords)
         started_at = self._clock()
-        queries = build_queries(product_name, keywords)
-        units = -(-MAX_VIDEOS // MAX_RESULTS_PER_PAGE) + MAX_VIDEOS  # details, then comments
-        self._store.start_run(product_name, started_at, search_calls=len(queries), units=units)
+        plan = self._plan(product_name, len(build_queries(product_name, keywords)), window)
+        self._store.start_run(
+            product_name, started_at, search_calls=plan.queries, units=plan.units)
         try:
-            return self._run(product_name, keywords, started_at, len(queries), units)
+            return self._run(product_name, keywords, started_at, plan)
         except BaseException as exc:
             self._save_failure(product_name, started_at, exc)
             raise
+
+    def _plan(self, product: str, queries: int, window: Window | None) -> Plan:
+        if window is None:
+            return Plan(queries)
+        videos_from = window.videos_from()
+        progress = self._store.load_progress(product, videos_from)
+        after = videos_from
+        if progress.last_run is not None:
+            after = max(after, progress.last_run - SEARCH_OVERLAP)
+        return Plan(queries, True, after, progress.videos)
 
     def _save_failure(self, product: str, started_at: datetime, exc: BaseException) -> None:
         quota = self._client.quota
@@ -178,8 +226,7 @@ class Collector:
             logger.warning("The failed run could not be written down: %s", lost)
 
     def _run(
-        self, product_name: str, keywords: list[str], started_at: datetime,
-        search_calls: int, units: int,
+        self, product_name: str, keywords: list[str], started_at: datetime, plan: Plan,
     ) -> RunResult:
         stage_seconds: dict[str, float] = {}
         counts: Counter[str] = Counter()
@@ -199,22 +246,38 @@ class Collector:
         stage("cleanup", began)
 
         # NFR-03: refuse to start unless the worst case fits (all searches, details, comments).
-        self._client.quota.ensure_can_afford(search_calls=search_calls, units=units)
+        self._client.quota.ensure_can_afford(search_calls=plan.queries, units=plan.units)
 
         began = self._timer()
-        hits = collect_videos(self._client, product_name, keywords)
+        hits = collect_videos(
+            self._client, product_name, keywords,
+            published_after=plan.published_after, known=plan.known.keys())
         stage("search", began)
 
         began = self._timer()
-        details = self._client.get_video_details([hit.video_id for hit in hits])
+        found = self._client.get_video_details([*(hit.video_id for hit in hits), *plan.known])
+        refresh = set(most_active(found, plan.known))
+        again = {v for v, k in plan.known.items() if k.comments_failed or k.transcript_failed}
+        # New videos first, so they get their transcripts before any block (R1).
+        details = [d for d in found if d.video_id not in plan.known]
+        new = len(details)
+        details += [d for d in found if d.video_id in refresh | again]
+        if plan.monitoring:
+            counts["monitoring_run"] = 1
+            counts["videos_new"] = new
+            counts["videos_refreshed"] = len(refresh)
+            counts["videos_tried_again"] = len(details) - new - len(refresh)
         for item in details:
             self._cache.save_video_details(item)
         counts["videos_found"] = len(hits)
-        counts["videos_without_details"] = len(hits) - len(details)
+        counts["videos_without_details"] = len(hits) - new
         stage("details", began)
 
         began = self._timer()
-        comments = {item.video_id: self._comments_for(item, counts, fetched) for item in details}
+        comments = {
+            item.video_id: self._comments_for(item, counts, fetched, item.video_id in refresh)
+            for item in details
+        }
         stage("comments", began)
 
         began = self._timer()
@@ -279,8 +342,9 @@ class Collector:
         details: VideoDetails,
         counts: Counter[str],
         fetched: dict[tuple[str, str], datetime],
+        refresh: bool = False,
     ) -> CommentsResult:
-        cached = self._cache.load_comments(details.video_id)
+        cached = None if refresh else self._cache.load_comments(details.video_id)
         if cached is not None:
             counts["comments_from_cache"] += 1
             fetched["comments", details.video_id] = cached.fetched_at
@@ -289,7 +353,8 @@ class Collector:
             # Nothing to fetch. Not cached, so new comments are picked up next run.
             counts["comments_skipped_zero"] += 1
             return CommentsResult(details.video_id, "ok")
-        result = self._client.get_comments(details.video_id)
+        # The top comments are saved already, so a refresh asks for the newest ones.
+        result = self._client.get_comments(details.video_id, newest_first=refresh)
         self._cache.save_comments(result)
         return result
 
