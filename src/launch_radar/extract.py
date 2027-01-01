@@ -6,7 +6,9 @@ in that piece (R5), combine the pieces into one view of the video, and save it.
 
 Since M4 step 2 (ADR-0003) the run comes from PostgreSQL (or from a run file) and results go
 to PostgreSQL, which also decides what is already done. Each video is saved as soon as it is
-finished. A database error stops the run; finished videos stay saved.
+finished. A database error stops the run; finished videos stay saved. A few pieces are sent
+at the same time (`parallel.calls_in_order()`, NFR-01), but they are checked, saved and
+reported in run order, on the main thread.
 
 Providers follow ADR-0004: the main one (Gemini) answers until its free limit is used up
 or its key is rejected, then the backup (Groq) takes over for the rest of the run. A
@@ -21,9 +23,11 @@ import json
 import logging
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from itertools import islice
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -51,7 +55,8 @@ from launch_radar.llm import (
     LLMClient,
     LLMError,
 )
-from launch_radar.preprocess import chunk_text, clean_text
+from launch_radar.parallel import LLM_WORKERS, calls_in_order
+from launch_radar.preprocess import Chunk, chunk_text, clean_text
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +201,9 @@ class FailoverExtractor:
 
     def __init__(self, extractors: Sequence[tuple[str, Extractor]]) -> None:
         self._failover = Failover(extractors)
+
+    def stop(self) -> None:
+        self._failover.stop()
 
     def extract(
         self, source_id: str, text: str, *, product: str, title: str, part: int, parts: int
@@ -383,6 +391,7 @@ class ExtractionRunner:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         timer: Callable[[], float] = time.monotonic,
         progress: Callable[[str], None] = lambda line: None,
+        workers: int = LLM_WORKERS,
     ) -> None:
         self._failover = FailoverExtractor(extractors)
         self._store = store
@@ -390,6 +399,7 @@ class ExtractionRunner:
         self._clock = clock
         self._timer = timer
         self._progress = progress
+        self._workers = workers
 
     def run(
         self,
@@ -422,39 +432,52 @@ class ExtractionRunner:
         if limit is not None:
             chosen = chosen[:limit]
 
-        for number, source in enumerate(chosen, start=1):
-            label = f"[{number}/{len(chosen)}] {source.language} {source.video_id}"
-            if stopped:
-                counts["videos_not_done"] += 1
-                continue
-            if source.video_id in done:
-                counts["videos_already_done"] += 1
-                self._progress(f"{label}: already done")
-                continue
-            pieces, stopped = self._extract_video(run_videos.product, source, failed)
-            if not any(p.status == "ok" for p in pieces) and stopped:
-                counts["videos_not_done"] += 1  # nothing to save; the next run tries again
-                self._progress(f"{label}: not done ({stopped})")
-                continue
-            record = video_record(
-                source, run_videos.product, pieces, self._clock()
-            )
-            self._store.save_video_extraction(record)
-            status = video_status(pieces)
-            counts[f"videos_{status}"] += 1
-            for p in pieces:
-                counts[f"pieces_{p.status}"] += 1
-                counts["quotes_checked"] += p.checked
-                counts["quotes_real"] += p.verified
-                if p.status == "ok":
-                    by_model[p.model] += 1
-            models = ", ".join(sorted({p.model for p in pieces if p.model})) or "none"
-            real = sum(p.verified for p in pieces)
-            checked = sum(p.checked for p in pieces)
-            self._progress(
-                f"{label}: {status}, {sum(p.status == 'ok' for p in pieces)}/{len(pieces)} "
-                f"pieces, {real}/{checked} quotes real ({models})"
-            )
+        chunks = {
+            v.video_id: chunk_text(v.text) for v in chosen if v.video_id not in done
+        }
+        tasks = (
+            self._piece_task(run_videos.product, v, chunk, len(chunks[v.video_id]))
+            for v in chosen
+            if v.video_id in chunks
+            for chunk in chunks[v.video_id]
+        )
+        with calls_in_order(tasks, workers=self._workers, stop=self._failover.stop) as results:
+            for number, source in enumerate(chosen, start=1):
+                label = f"[{number}/{len(chosen)}] {source.language} {source.video_id}"
+                stopped_before = bool(stopped)
+                if source.video_id not in chunks:
+                    if stopped_before:
+                        counts["videos_not_done"] += 1
+                        continue
+                    counts["videos_already_done"] += 1
+                    self._progress(f"{label}: already done")
+                    continue
+                pieces, out_of_providers = self._collect_video(
+                    source, chunks[source.video_id], results, failed
+                )
+                stopped = stopped or out_of_providers
+                if not any(p.status == "ok" for p in pieces) and stopped:
+                    counts["videos_not_done"] += 1  # nothing to save; the next run tries again
+                    if not stopped_before:
+                        self._progress(f"{label}: not done ({stopped})")
+                    continue
+                record = video_record(source, run_videos.product, pieces, self._clock())
+                self._store.save_video_extraction(record)
+                status = video_status(pieces)
+                counts[f"videos_{status}"] += 1
+                for p in pieces:
+                    counts[f"pieces_{p.status}"] += 1
+                    counts["quotes_checked"] += p.checked
+                    counts["quotes_real"] += p.verified
+                    if p.status == "ok":
+                        by_model[p.model] += 1
+                models = ", ".join(sorted({p.model for p in pieces if p.model})) or "none"
+                real = sum(p.verified for p in pieces)
+                checked = sum(p.checked for p in pieces)
+                self._progress(
+                    f"{label}: {status}, {sum(p.status == 'ok' for p in pieces)}/{len(pieces)} "
+                    f"pieces, {real}/{checked} quotes real ({models})"
+                )
 
         return ExtractSummary(
             product=run_videos.product,
@@ -466,26 +489,32 @@ class ExtractionRunner:
             seconds=round(self._timer() - began, 1),
         )
 
-    def _extract_video(
-        self, product: str, source: VideoSource, failed: list[str]
+    def _piece_task(
+        self, product: str, source: VideoSource, chunk: Chunk, parts: int
+    ) -> Callable[[], ExtractionOutcome]:
+        return lambda: self._failover.extract(
+            source.video_id,
+            chunk.text,
+            product=product,
+            title=source.title,
+            part=chunk.index + 1,
+            parts=parts,
+        )
+
+    def _collect_video(
+        self,
+        source: VideoSource,
+        chunks: Sequence[Chunk],
+        results: Iterator[Future[ExtractionOutcome]],
+        failed: list[str],
     ) -> tuple[list[PieceOutcome], str]:
-        chunks = chunk_text(source.text)
+        """One video's pieces, in order, and why the run must stop ("" if it need not)."""
         pieces: list[PieceOutcome] = []
         stopped = ""
-        for chunk in chunks:
+        for chunk, done in zip(chunks, islice(results, len(chunks)), strict=True):
             part = chunk.index + 1
-            if stopped:
-                pieces.append(PieceOutcome(part, "failed", error=f"not done: {stopped}"))
-                continue
             try:
-                outcome = self._failover.extract(
-                    source.video_id,
-                    chunk.text,
-                    product=product,
-                    title=source.title,
-                    part=part,
-                    parts=len(chunks),
-                )
+                outcome = done.result()
             except AllProvidersDownError as exc:
                 stopped = str(exc)
                 pieces.append(PieceOutcome(part, "failed", error=f"not done: {stopped}"))

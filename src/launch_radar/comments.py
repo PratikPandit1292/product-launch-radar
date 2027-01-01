@@ -8,6 +8,8 @@ save the labels.
 - Since M4 step 2 (ADR-0003) the run comes from PostgreSQL (or from a run file) and labels go
   to PostgreSQL, which also decides what is already done. Each video is saved as soon as it
   is finished. A database error stops the run; finished videos stay saved.
+- A few batches are sent at the same time (`parallel.calls_in_order()`, NFR-01), but they are
+  saved, counted and reported in run order, on the main thread.
 - No evidence quote is asked for: the comment itself is the evidence, and reports link to
   it (FR-22).
 - Comments already labelled with the current comment prompt are skipped one by one, so a
@@ -29,6 +31,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
@@ -60,6 +63,7 @@ from launch_radar.llm import (
     Pacer,
     ask_until_valid,
 )
+from launch_radar.parallel import LLM_WORKERS, calls_in_order
 from launch_radar.preprocess import PreparedComment, prepare_run
 
 logger = logging.getLogger(__name__)
@@ -106,6 +110,10 @@ class CommentClassifier:
         self._max_format_retries = max_format_retries
         self._schema = comment_batch_json_schema()
         self._system = prompts.build_comment_system_prompt(self._schema, prompt_version)
+
+    def stop(self, error: LLMError) -> None:
+        """Let no new call start: each raises `error` instead (`llm.Stoppable`)."""
+        self._pacer.close(error)
 
     def classify(
         self, source_id: str, texts: Sequence[str], *, product: str, title: str
@@ -252,6 +260,7 @@ class CommentRunner:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         timer: Callable[[], float] = time.monotonic,
         progress: Callable[[str], None] = lambda line: None,
+        workers: int = LLM_WORKERS,
     ) -> None:
         self._failover = Failover(classifiers)
         self._store = store
@@ -260,6 +269,7 @@ class CommentRunner:
         self._clock = clock
         self._timer = timer
         self._progress = progress
+        self._workers = workers
 
     def run(
         self, source: RunComments, *, limit: int | None = None, redo: bool = False
@@ -281,68 +291,78 @@ class CommentRunner:
         video_ids = list(source.by_video)
         if limit is not None:
             video_ids = video_ids[:limit]
-        for number, video_id in enumerate(video_ids, start=1):
-            comments = source.by_video[video_id]
-            label = f"[{number}/{len(video_ids)}] {video_id}"
-            if stopped:
-                counts["videos_not_done"] += 1
-                continue
-            todo = [c for c in comments if c.comment_id not in labelled]
-            done = len(comments) - len(todo)
-            counts["comments_already_done"] += done
-            if not todo:
-                counts["videos_already_done"] += 1
-                self._progress(f"{label}: already done ({len(comments)} comments)")
-                continue
+        todo = {
+            v: [c for c in source.by_video[v] if c.comment_id not in labelled] for v in video_ids
+        }
+        batches = {v: split_batches(todo[v], self._batch_size) for v in video_ids}
+        tasks = (self._batch_task(source, v, batch) for v in video_ids for batch in batches[v])
+        with calls_in_order(tasks, workers=self._workers, stop=self._failover.stop) as results:
+            for number, video_id in enumerate(video_ids, start=1):
+                label = f"[{number}/{len(video_ids)}] {video_id}"
+                total, new = len(source.by_video[video_id]), len(todo[video_id])
+                done = total - new
+                stopped_before = bool(stopped)
+                if not stopped_before:
+                    counts["comments_already_done"] += done
+                if not new:
+                    if stopped_before:
+                        counts["videos_not_done"] += 1
+                        continue
+                    counts["videos_already_done"] += 1
+                    self._progress(f"{label}: already done ({total} comments)")
+                    continue
 
-            rows: list[dict[str, Any]] = []
-            for batch in split_batches(todo, self._batch_size):
-                if stopped:
-                    rows += [comment_row(c, error=f"not done: {stopped}") for c in batch]
-                    continue
-                try:
-                    outcome = self._classify(source, video_id, batch)
-                except AllProvidersDownError as exc:
-                    stopped = str(exc)
-                    rows += [comment_row(c, error=f"not done: {stopped}") for c in batch]
-                    continue
-                except LLMError as exc:
-                    counts["batches_failed"] += 1
-                    failed.append(f"{video_id} ({len(batch)} comments): {exc}")
-                    logger.warning("%s: a batch of %d failed: %s", video_id, len(batch), exc)
-                    rows += [comment_row(c, error=str(exc)) for c in batch]
-                    continue
-                counts["batches_ok"] += 1
-                by_model[outcome.model] += 1
-                for comment, item in zip(batch, outcome.labels, strict=True):
-                    rows.append(comment_row(comment, item, model=outcome.model))
+                rows: list[dict[str, Any]] = []
+                video_batches = batches[video_id]
+                for batch, answer in zip(
+                    video_batches, islice(results, len(video_batches)), strict=True
+                ):
+                    try:
+                        outcome = answer.result()
+                    except AllProvidersDownError as exc:
+                        stopped = str(exc)
+                        rows += [comment_row(c, error=f"not done: {stopped}") for c in batch]
+                        continue
+                    except LLMError as exc:
+                        counts["batches_failed"] += 1
+                        failed.append(f"{video_id} ({len(batch)} comments): {exc}")
+                        logger.warning("%s: a batch of %d failed: %s", video_id, len(batch), exc)
+                        rows += [comment_row(c, error=str(exc)) for c in batch]
+                        continue
+                    counts["batches_ok"] += 1
+                    by_model[outcome.model] += 1
+                    for comment, item in zip(batch, outcome.labels, strict=True):
+                        rows.append(comment_row(comment, item, model=outcome.model))
 
-            new_ok = sum(r["status"] == "ok" for r in rows)
-            if new_ok == 0 and stopped and not done:
-                counts["videos_not_done"] += 1  # nothing to save; the next run tries again
-                self._progress(f"{label}: not done ({stopped})")
-                continue
-            status = "ok" if new_ok == len(todo) else ("partial" if done + new_ok else "failed")
-            self._store.save_comment_labels({
-                "source_type": "comments",
-                "video_id": video_id,
-                "product": source.product,
-                "prompt_version": prompts.COMMENT_PROMPT_VERSION,
-                "created_at": self._clock().isoformat(),
-                "comments": rows,
-            })
-            counts[f"videos_{status}"] += 1
-            counts["comments_sent"] += len(todo)
-            counts["comments_ok"] += new_ok
-            counts["comments_failed"] += len(todo) - new_ok
-            for row in rows:
-                if row["status"] == "ok":
-                    counts[f"sentiment_{row['sentiment']}"] += 1
-                    counts["red_flags"] += row["red_flag"] is not None
-            self._progress(
-                f"{label}: {status}, {new_ok}/{len(todo)} new comments labelled"
-                + (f", {done} already done" if done else "")
-            )
+                new_ok = sum(r["status"] == "ok" for r in rows)
+                if new_ok == 0 and stopped and (stopped_before or not done):
+                    counts["videos_not_done"] += 1  # nothing to save; the next run tries again
+                    if not stopped_before:
+                        self._progress(f"{label}: not done ({stopped})")
+                    continue
+                if stopped_before:  # sent before the stop was noticed, and answered
+                    counts["comments_already_done"] += done
+                status = "ok" if new_ok == new else ("partial" if done + new_ok else "failed")
+                self._store.save_comment_labels({
+                    "source_type": "comments",
+                    "video_id": video_id,
+                    "product": source.product,
+                    "prompt_version": prompts.COMMENT_PROMPT_VERSION,
+                    "created_at": self._clock().isoformat(),
+                    "comments": rows,
+                })
+                counts[f"videos_{status}"] += 1
+                counts["comments_sent"] += new
+                counts["comments_ok"] += new_ok
+                counts["comments_failed"] += new - new_ok
+                for row in rows:
+                    if row["status"] == "ok":
+                        counts[f"sentiment_{row['sentiment']}"] += 1
+                        counts["red_flags"] += row["red_flag"] is not None
+                self._progress(
+                    f"{label}: {status}, {new_ok}/{new} new comments labelled"
+                    + (f", {done} already done" if done else "")
+                )
 
         return CommentSummary(
             product=source.product,
@@ -354,11 +374,11 @@ class CommentRunner:
             seconds=round(self._timer() - began, 1),
         )
 
-    def _classify(
+    def _batch_task(
         self, source: RunComments, video_id: str, batch: Sequence[PreparedComment]
-    ) -> ClassifyOutcome:
+    ) -> Callable[[], ClassifyOutcome]:
         texts = [c.text for c in batch]
-        return self._failover.call(
+        return lambda: self._failover.call(
             video_id,
             lambda classifier: classifier.classify(
                 video_id, texts, product=source.product, title=source.titles.get(video_id, "")

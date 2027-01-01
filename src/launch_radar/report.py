@@ -17,7 +17,8 @@ LLM writes words, code writes numbers and quotes.
   and the quotes shown are copied from the database, so a quote can never be made up.
 - Each card is saved in the database (`topic_cards`) with a fingerprint of the exact
   sources sent: an unchanged topic is never sent again. One failed card is reported as
-  "not available" and never stops the report (NFR-04).
+  "not available" and never stops the report (NFR-04). A few cards are written at the same
+  time (`parallel.calls_in_order()`, NFR-01) and reported in topic order.
 
 The report is Markdown in `data/reports/<product>/<date>.md`. It holds YouTube text
 (quotes), so it stays in the git-ignored `data/` folder and is purged after 30 days like
@@ -62,6 +63,7 @@ from launch_radar.llm import (
     Pacer,
     ask_until_valid,
 )
+from launch_radar.parallel import LLM_WORKERS, calls_in_order
 from launch_radar.topics import (
     OTHER,
     TopicMap,
@@ -530,6 +532,10 @@ class CardWriter:
         self._schema = card_json_schema()
         self._system = prompts.build_summary_system_prompt(self._schema, prompt_version)
 
+    def stop(self, error: LLMError) -> None:
+        """Let no new call start: each raises `error` instead (`llm.Stoppable`)."""
+        self._pacer.close(error)
+
     def write(
         self, product: str, topic: str, sample: Sequence[tuple[str, Source]]
     ) -> CardOutcome:
@@ -812,12 +818,14 @@ class ReportBuilder:
         reports_dir: Path = DEFAULT_REPORTS_DIR,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         progress: Callable[[str], None] = lambda line: None,
+        workers: int = LLM_WORKERS,
     ) -> None:
         self._failover = Failover(writers)
         self._store = store
         self._reports_dir = reports_dir
         self._clock = clock
         self._progress = progress
+        self._workers = workers
 
     def run(self, product: str) -> ReportResult:
         """Refresh the totals, write or reuse each topic card, and save the report.
@@ -839,49 +847,49 @@ class ReportBuilder:
         failed: dict[str, str] = {}
         stopped = ""
         topics = [t for t in totals.topics() if t not in (OTHER, UNMAPPED)]
-        for number, topic in enumerate(topics, start=1):
-            label = f"[{number}/{len(topics)}] {topic}"
-            sources = evidence.by_topic.get(topic, [])
-            sample = build_sample(sources)
-            if not sample:
-                self._progress(f"{label}: nothing to read")
-                continue
-            mark = fingerprint(topic, sample, prompts.SUMMARY_PROMPT_VERSION)
-            if topic in saved and saved[topic].fingerprint == mark:
-                cards[topic] = saved[topic]
-                reused.append(topic)
-                self._progress(f"{label}: unchanged, saved card reused")
-                continue
-            if stopped:
-                failed[topic] = f"every AI provider is out ({stopped})"
-                continue
-            def task(
-                writer: CardWriter,
-                topic: str = topic,
-                sample: list[tuple[str, Source]] = sample,
-            ) -> CardOutcome:
-                return writer.write(product, topic, sample)
-
-            try:
-                outcome = self._failover.call(f"card {topic}", task)
-            except AllProvidersDownError as exc:
-                stopped = str(exc)
-                failed[topic] = f"every AI provider is out ({stopped})"
-                self._progress(f"{label}: not done, {stopped}")
-                continue
-            except LLMError as exc:
-                failed[topic] = str(exc)
-                logger.warning("card %s failed: %s", topic, exc)
-                self._progress(f"{label}: failed, {exc}")
-                continue
-            comments = sum(s.kind == "comment" for s in sources)
-            cards[topic] = Card(
-                topic, outcome.checked, sum(s.kind == "comment" for _, s in sample), comments,
-                sum(s.kind == "video" for _, s in sample), outcome.model,
-                prompts.SUMMARY_PROMPT_VERSION, mark, now.isoformat(),
-            )
-            new.append(topic)
-            self._progress(f"{label}: new card ({outcome.model})")
+        samples = {t: build_sample(evidence.by_topic.get(t, [])) for t in topics}
+        marks = {
+            t: fingerprint(t, sample, prompts.SUMMARY_PROMPT_VERSION)
+            for t, sample in samples.items()
+        }
+        to_write = [
+            t for t in topics
+            if samples[t] and not (t in saved and saved[t].fingerprint == marks[t])
+        ]
+        tasks = (self._card_task(product, t, samples[t]) for t in to_write)
+        with calls_in_order(tasks, workers=self._workers, stop=self._failover.stop) as results:
+            for number, topic in enumerate(topics, start=1):
+                label = f"[{number}/{len(topics)}] {topic}"
+                sample = samples[topic]
+                if not sample:
+                    self._progress(f"{label}: nothing to read")
+                    continue
+                if topic not in to_write:
+                    cards[topic] = saved[topic]
+                    reused.append(topic)
+                    self._progress(f"{label}: unchanged, saved card reused")
+                    continue
+                try:
+                    outcome = next(results).result()
+                except AllProvidersDownError as exc:
+                    if not stopped:
+                        stopped = str(exc)
+                        self._progress(f"{label}: not done, {stopped}")
+                    failed[topic] = f"every AI provider is out ({stopped})"
+                    continue
+                except LLMError as exc:
+                    failed[topic] = str(exc)
+                    logger.warning("card %s failed: %s", topic, exc)
+                    self._progress(f"{label}: failed, {exc}")
+                    continue
+                cards[topic] = Card(
+                    topic, outcome.checked, sum(s.kind == "comment" for _, s in sample),
+                    sum(s.kind == "comment" for s in evidence.by_topic[topic]),
+                    sum(s.kind == "video" for _, s in sample), outcome.model,
+                    prompts.SUMMARY_PROMPT_VERSION, marks[topic], now.isoformat(),
+                )
+                new.append(topic)
+                self._progress(f"{label}: new card ({outcome.model})")
 
         self._store.save_cards(product, [cards[t].to_record() for t in topics if t in cards])
         path = folder / f"{now.date().isoformat()}.md"
@@ -893,6 +901,13 @@ class ReportBuilder:
         notes = list(totals.notes)
         notes += [f"{t}: {n}" for t in topics if t in cards for n in cards[t].checked.notes]
         return ReportResult(product, path, new, reused, failed, stopped, notes)
+
+    def _card_task(
+        self, product: str, topic: str, sample: Sequence[tuple[str, Source]]
+    ) -> Callable[[], CardOutcome]:
+        return lambda: self._failover.call(
+            f"card {topic}", lambda writer: writer.write(product, topic, sample)
+        )
 
 
 def default_report_builder(
