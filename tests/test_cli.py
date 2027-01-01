@@ -1,10 +1,13 @@
 import io
 import json
+import logging
+import signal
 import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,6 +21,7 @@ from launch_radar.cli import (
     EXIT_FAILED,
     EXIT_OK,
     EXIT_USAGE,
+    Tee,
     build_parser,
     default_collector,
     main,
@@ -1129,3 +1133,161 @@ def test_report_needs_an_llm_key() -> None:
     assert code == EXIT_USAGE
     assert "no LLM key" in err
     assert made == []
+
+
+# --- run: everything that is due ---------------------------------------------------
+
+
+class SavingCollector(FakeCollector):
+    """Saves an empty monitoring run, as the real one does, started at the fake time."""
+
+    def __init__(self, store: Store, now: datetime, error: BaseException | None = None) -> None:
+        super().__init__(error)
+        self.store = store
+        self.now = now
+
+    def collect(
+        self, product_name: str, keywords: Sequence[str] = (), window: Window | None = None
+    ) -> RunResult:
+        logging.getLogger("launch_radar.test").warning("a warning about हिन्दी")
+        result = super().collect(product_name, keywords, window)
+        self.store.save_run({
+            "schema": 1, "videos": [], "summary": {
+                "product": product_name, "keywords": [], "started_at": self.now.isoformat(),
+                "finished_at": self.now.isoformat(), "stage_seconds": {},
+                "counts": {"monitoring_run": 1}, "quota": {
+                    "search_calls_used": 1, "units_used": 1}}})
+        return result
+
+
+class RunCli:
+    """`launch-radar run` against a real test database, with every other part faked."""
+
+    def __init__(self, engine: Engine, data: Path) -> None:
+        self.url = engine.url.render_as_string(hide_password=False)
+        self.store = Store(engine)
+        self.data = data
+        self.calls: list[str] = []
+        self.error: BaseException | None = None
+        self.settings = Settings(
+            youtube_api_key=SECRET, gemini_api_key=SECRET, database_url=self.url)
+
+    def __call__(self, day: date, *argv: str) -> tuple[int, str]:
+        now = datetime(day.year, day.month, day.day, 19).astimezone(UTC)
+        out = io.StringIO()
+
+        def note(name: str, thing: Any) -> Any:
+            self.calls.append(name)
+            return thing
+
+        code = main(
+            ["run", *argv], load_settings=lambda: self.settings, out=out, err=out,
+            make_collector=lambda s, store: note(
+                "collect", SavingCollector(store, now, self.error)),
+            make_runner=lambda s, p, store: note("extract", FakeRunner()),
+            make_comment_runner=lambda s, p, store: note("comments", FakeCommentRunner()),
+            make_topic_merger=lambda s, store: note("topics", FakeTopicMerger()),
+            count_totals=lambda p, store: note("totals", a_totals()),
+            make_report_builder=lambda s, p, store: note("report", FakeReportBuilder(p)),
+            open_store=open_store, today=lambda: day, clock=lambda: now, data_dir=self.data)
+        assert SECRET not in out.getvalue() + self.log()
+        return code, out.getvalue()
+
+    def log(self) -> str:
+        return "".join(
+            p.read_text(encoding="utf-8") for p in sorted(self.data.glob("logs/*.log")))
+
+
+@pytest.fixture
+def run_due_cli(built_db: Engine, tmp_path: Path) -> RunCli:
+    cli = RunCli(built_db, tmp_path / "data")
+    cli.store.watch_product("Phone X", Window.from_launch(date(2027, 1, 15)))
+    return cli
+
+
+DAY_7 = date(2027, 1, 21)
+ALL_STEPS = ["collect", "extract", "comments", "topics", "totals", "report"]
+
+
+def test_run_does_everything_once_and_writes_a_log(run_due_cli: RunCli) -> None:
+    code, output = run_due_cli(DAY_7)
+    assert code == EXIT_OK, output
+    assert run_due_cli.calls == ALL_STEPS
+    log = run_due_cli.log()
+    assert all(line in log for line in output.splitlines())
+    assert "a warning about हिन्दी" in log
+    assert "--- report: done in" in log
+
+    code, output = run_due_cli(DAY_7)  # the second start of the evening
+    assert code == EXIT_OK
+    assert "Nothing is due today" in output
+    assert run_due_cli.calls == ALL_STEPS
+
+
+def test_dry_run_changes_nothing(run_due_cli: RunCli) -> None:
+    for _ in range(2):
+        code, output = run_due_cli(DAY_7, "--dry-run")
+        assert code == EXIT_OK
+        assert "day 7 of 28): collect (day 7), analyse, report (day 7)" in output
+    assert run_due_cli.calls == []
+    assert not run_due_cli.data.exists()
+
+
+def test_run_exits_1_when_a_product_failed(run_due_cli: RunCli) -> None:
+    run_due_cli.error = QuotaExceededError("used up")
+    code, output = run_due_cli(DAY_7)
+    assert code == EXIT_FAILED
+    assert "to be tried again: Phone X" in output
+    assert run_due_cli.calls == ["collect"]
+
+
+def test_run_stops_when_another_one_is_busy(run_due_cli: RunCli) -> None:
+    with run_due_cli.store.run_lock():
+        code, output = run_due_cli(DAY_7)
+    assert code == EXIT_OK
+    assert "Another run is still busy" in output
+    assert run_due_cli.calls == []
+
+
+@pytest.mark.parametrize("missing", ["youtube_api_key", "gemini_api_key"])
+def test_run_without_a_key_still_cleans_up(run_due_cli: RunCli, missing: str) -> None:
+    run_due_cli.settings = replace(run_due_cli.settings, **{missing: ""})
+    code, output = run_due_cli(DAY_7)
+    assert code == EXIT_USAGE
+    assert "Clean-up" in output
+    assert "Error:" in output
+    assert run_due_cli.calls == []
+
+
+def test_ctrl_c_ends_the_run_and_not_just_the_step(
+    run_due_cli: RunCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def press(self: FakeCollector, *args: Any) -> RunResult:
+        signal.raise_signal(signal.SIGINT)
+        return run_result()
+
+    before = signal.getsignal(signal.SIGINT)
+    run_due_cli.store.watch_product("Car Y", Window.from_launch(date(2027, 1, 15)))
+    monkeypatch.setattr(SavingCollector, "collect", press)
+    code, output = run_due_cli(DAY_7)
+    assert code == EXIT_FAILED
+    assert "The next run goes on from here" in output
+    assert run_due_cli.calls == ["collect"]
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_run_works_without_a_terminal_and_on_an_old_one() -> None:
+    log = io.StringIO()
+    Tee(log, None).write("हिन्दी")
+    old = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    Tee(log, old).write("हिन्दी ok")
+    Tee(log, old).flush()
+    assert log.getvalue() == "हिन्दीहिन्दी ok"
+
+
+def test_run_needs_a_database(tmp_path: Path) -> None:
+    out = io.StringIO()
+    code = main(["run"], load_settings=lambda: Settings(), out=out, err=out,
+                data_dir=tmp_path, today=lambda: DAY_7)
+    assert code == EXIT_USAGE
+    assert "DATABASE_URL is not set" in out.getvalue()

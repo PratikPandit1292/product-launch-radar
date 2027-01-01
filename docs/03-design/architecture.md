@@ -37,7 +37,7 @@ Scheduler ──► Collector ──► raw cache/DB
 
 **Step by step:**
 1. User creates a product (name, keywords, launch date); the window is set.
-2. Scheduler starts a run at the planned cadence.
+2. Scheduler starts `launch-radar run` every evening; it does only what is due (D11) and goes on where an unfinished run stopped.
 3. Collector searches, fetches details, comments, and transcripts; skips what is cached.
 4. Preprocessor cleans, detects language, dedupes, flags sponsorship.
 5. Analyzer extracts aspects, sentiment, claims, and red flags per video and per comment batch.

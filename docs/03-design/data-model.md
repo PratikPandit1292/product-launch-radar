@@ -22,7 +22,7 @@ Nine tables exist: `products`, `runs`, `videos`, `transcripts`, `comments`, `ext
 - `videos`, `transcripts` and `comments` have `fetched_at`, which the 30-day purge (NFR-07) will use. Deleting a video deletes its transcript and comments, but not its extractions.
 - `transcripts` and `comments` point to the video row (`video_ref`), because the same YouTube video may belong to two products.
 - `extractions` has `product_id`, for the same reason. It also has `video_id` (for a comment too), `status`, `language`, `published_at`, `sponsor_group` and `details` (pieces and quote checks of a video; likes and copies of a comment), so totals still work after the raw video is deleted. A comment that could not be labelled gets no row, so the next run tries it again.
-- `runs.stats` holds the keywords, counts, stage times and `video_ids`, the videos of that run in search order. The purge removes `video_ids` after 30 days; the numbers stay.
+- `runs.stats` holds the keywords, counts, stage times and `video_ids`, the videos of that run in search order. The purge removes `video_ids` after 30 days; the numbers stay. `launch-radar run` adds `analysed_at` and `reported_at` when the steps after that run are finished.
 - `aspect_scores`: the group column is `sponsor_group` (`group` is a reserved SQL word) and the date is `day`. An empty `day` means the date is unknown; an empty `aspect` means the item's overall sentiment.
 - `topic_cards` also has `notes` and `reviewer_quotes_sent`.
 
