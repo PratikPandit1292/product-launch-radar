@@ -18,11 +18,11 @@ Exit codes (the scheduler at M4 relies on them):
     1  the run failed: not enough quota, YouTube refused the request, no connection, an
        unreadable run file, or (extract, comments) every LLM provider ran out before the end,
        (topics, totals, report) a broken topics file, (topics) no LLM answer could be
-       used, (report) every LLM provider ran out before the last card (the report is saved),
-       or (db) the database cannot be reached or refused the change
+       used, (report) every LLM provider ran out before the last card (the report is saved), or
+       (collect, db) the database cannot be reached, is not up to date or refused the change
     2  the command was used wrongly: no API key, an empty product name, (extract,
        comments) no run file for the product yet, (topics, totals, report) nothing labelled
-       yet, (report) no topics file yet, or (db) no usable DATABASE_URL
+       yet, (report) no topics file yet, or (collect, db) no usable DATABASE_URL
 Error messages are one line and never contain the API key.
 """
 
@@ -30,7 +30,8 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Protocol, TextIO
 
@@ -130,11 +131,35 @@ class TopicMerging(Protocol):
     def run(self, product: str, *, fresh: bool = False) -> TopicResult: ...
 
 
-def default_collector(settings: Settings) -> RunsCollection:
+class NoDatabaseError(DatabaseError):
+    """DATABASE_URL is missing or not an address: a usage error, not a failed run."""
+
+
+@contextmanager
+def open_store(settings: Settings) -> Iterator[Store]:
+    """The database, checked before any quota or LLM call is spent."""
+    if not settings.database_url:
+        raise NoDatabaseError("DATABASE_URL is not set. Add it to .env (see .env.example)")
+    try:
+        engine = connect(settings.database_url)
+    except DatabaseError as exc:
+        raise NoDatabaseError(str(exc)) from None
+    try:
+        require_up_to_date(engine)
+        yield Store(engine)
+    finally:
+        engine.dispose()
+
+
+OpenStore = Callable[[Settings], AbstractContextManager[Store]]
+
+
+def default_collector(settings: Settings, store: Store) -> RunsCollection:
     return Collector(
         YouTubeClient(settings.youtube_api_key, QuotaTracker()),
         YouTubeTranscriptProvider(),
         JsonCache(),
+        store=store,
     )
 
 
@@ -290,7 +315,7 @@ def print_extract_summary(s: ExtractSummary, out: TextIO) -> None:
 def main(
     argv: Sequence[str] | None = None,
     load_settings: Callable[[], Settings] = Settings.from_env,
-    make_collector: Callable[[Settings], RunsCollection] = default_collector,
+    make_collector: Callable[[Settings, Store], RunsCollection] = default_collector,
     out: TextIO | None = None,
     err: TextIO | None = None,
     make_runner: Callable[[Settings, Callable[[str], None]], ExtractRunning] = default_runner,
@@ -303,6 +328,7 @@ def main(
     make_report_builder: Callable[
         [Settings, Callable[[str], None]], ReportBuilding
     ] = default_report_builder,
+    open_store: OpenStore = open_store,
 ) -> int:
     out = out or sys.stdout
     err = err or sys.stderr
@@ -326,12 +352,39 @@ def main(
         return run_totals(product, count_totals, out, err)
     if args.command == "report":
         return run_report(product, settings, make_report_builder, out, err)
+    return run_collect(args, product, settings, make_collector, open_store, out, err)
+
+
+def run_collect(
+    args: argparse.Namespace,
+    product: str,
+    settings: Settings,
+    make_collector: Callable[[Settings, Store], RunsCollection],
+    open_store: OpenStore,
+    out: TextIO,
+    err: TextIO,
+) -> int:
     if not settings.youtube_api_key:
         print("Error: YOUTUBE_API_KEY is not set. Add it to .env (see .env.example)", file=err)
         return EXIT_USAGE
 
+    collecting = False
     try:
-        run = make_collector(settings).collect(product, args.keywords)
+        with open_store(settings) as store:
+            collecting = True
+            run = make_collector(settings, store).collect(product, args.keywords)
+    except NoDatabaseError as exc:
+        print(f"Error: {exc}", file=err)
+        return EXIT_USAGE
+    except DatabaseError as exc:
+        print(f"Error: {exc}", file=err)
+        if collecting:
+            print(
+                "If a run file was written in data/runs, copy it into the database soon with: "
+                "launch-radar db import",
+                file=err,
+            )
+        return EXIT_FAILED
     except QuotaExceededError as exc:
         print(f"Error: not enough quota for this run: {exc}", file=err)
         return EXIT_FAILED

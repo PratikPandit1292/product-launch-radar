@@ -3,16 +3,21 @@ import json
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
 import pytest
+from sqlalchemy import Engine
 
-from launch_radar.cli import EXIT_FAILED, EXIT_OK, EXIT_USAGE, build_parser, main
+import dbtools
+from launch_radar.cli import EXIT_FAILED, EXIT_OK, EXIT_USAGE, build_parser, main, open_store
 from launch_radar.collector import RunResult, RunSummary
 from launch_radar.comments import CommentSummary, RunComments
 from launch_radar.config import Settings
+from launch_radar.db import DatabaseError, connect
+from launch_radar.db.store import Store
 from launch_radar.extract import ExtractSummary, RunVideos
 from launch_radar.llm import AllProvidersDownError
 from launch_radar.quota import QuotaExceededError
@@ -57,6 +62,12 @@ class FakeCollector:
         return run_result()
 
 
+@contextmanager
+def fake_database(settings: Settings) -> Iterator[Store]:
+    """A store that is never used: the fakes do not touch the database."""
+    yield Store(connect("postgresql://u@127.0.0.1:1/unused"))
+
+
 def run_cli(
     argv: list[str], collector: FakeCollector, key: str = SECRET
 ) -> tuple[int, str, str, list[Settings]]:
@@ -64,7 +75,7 @@ def run_cli(
     out, err = io.StringIO(), io.StringIO()
     made: list[Settings] = []
 
-    def make(settings: Settings) -> FakeCollector:
+    def make(settings: Settings, store: Store) -> FakeCollector:
         made.append(settings)
         return collector
 
@@ -74,6 +85,7 @@ def run_cli(
         make_collector=make,
         out=out,
         err=err,
+        open_store=fake_database,
     )
     output, errors = out.getvalue(), err.getvalue()
     assert SECRET not in output + errors  # the key is never shown, whatever happens
@@ -167,6 +179,57 @@ def test_unexpected_errors_are_not_hidden() -> None:
         run_cli(["collect", "iPhone 17"], FakeCollector(RuntimeError("bug")))
 
 
+# --- collect and the database ------------------------------------------------
+
+
+def collect_with(database_url: str, collector: FakeCollector) -> tuple[int, str]:
+    """`collect` with the real `open_store()`; returns the exit code and the errors."""
+    err = io.StringIO()
+    code = main(
+        ["collect", "iPhone 17"],
+        load_settings=lambda: Settings(youtube_api_key=SECRET, database_url=database_url),
+        make_collector=lambda s, store: collector,
+        out=io.StringIO(),
+        err=err,
+    )
+    return code, err.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("url", "code", "message"),
+    [
+        ("", EXIT_USAGE, "DATABASE_URL is not set"),
+        ("mysql://u:s3cret@localhost/x", EXIT_USAGE, "DATABASE_URL must look like"),
+        ("postgresql://u:s3cret@127.0.0.1:1/x", EXIT_FAILED, "cannot connect"),
+    ],
+    ids=["missing", "wrong", "down"],
+)
+def test_collect_checks_the_database_before_it_starts(url: str, code: int, message: str) -> None:
+    collector = FakeCollector()
+    got, errors = collect_with(url, collector)
+    assert got == code and message in errors and "s3cret" not in errors
+    assert errors.count("\n") == 1 and collector.calls == []
+
+
+def test_collect_refuses_old_tables(empty_db: Engine) -> None:
+    collector = FakeCollector()
+    code, errors = collect_with(dbtools.test_database_url(), collector)
+    assert code == EXIT_FAILED and "launch-radar db upgrade" in errors
+    assert collector.calls == []
+
+
+def test_collect_says_how_to_save_a_run_the_database_missed() -> None:
+    code, _, errors, _ = run_cli(
+        ["collect", "iPhone 17"], FakeCollector(DatabaseError("the save was refused")))
+    assert code == EXIT_FAILED
+    assert "Error: the save was refused" in errors and "launch-radar db import" in errors
+
+
+def test_open_store_gives_a_working_store(built_db: Engine) -> None:
+    with open_store(Settings(database_url=dbtools.test_database_url())) as store:
+        assert store.load_run("Phone X") is None
+
+
 # --- python -m launch_radar ------------------------------------------------
 
 
@@ -242,7 +305,7 @@ def run_extract_cli(
     code = main(
         argv,
         load_settings=lambda: settings or Settings(gemini_api_key=SECRET, groq_api_key=SECRET),
-        make_collector=lambda s: FakeCollector(),
+        make_collector=lambda s, store: FakeCollector(),
         out=out,
         err=err,
         make_runner=lambda s, progress: runner,

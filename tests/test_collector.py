@@ -1,5 +1,6 @@
 import itertools
 import json
+import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -7,9 +8,14 @@ from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy import Engine, select
 
 from launch_radar.cache import JsonCache
-from launch_radar.collector import Collector, grade, slugify
+from launch_radar.collector import Collector, RunStore, grade, slugify
+from launch_radar.db import DatabaseError
+from launch_radar.db.models import Comment as CommentRow
+from launch_radar.db.models import Transcript as TranscriptRow
+from launch_radar.db.store import FetchTimes, Store
 from launch_radar.quota import QuotaExceededError, QuotaTracker
 from launch_radar.transcripts import Transcript, TranscriptResult, TranscriptStatus
 from launch_radar.youtube import CommentsResult, CommentsStatus, YouTubeClient
@@ -121,15 +127,43 @@ class FakeClock:
 
 
 @dataclass
+class FakeStore:
+    """Keeps what the collector saves. `world` shows what was requested before the purge."""
+
+    world: World
+    purged: dict[str, int] = field(default_factory=dict)  # what purge() reports
+    fail_on: str = ""  # "purge" or "save"
+    saved: list[tuple[dict[str, Any], FetchTimes]] = field(default_factory=list)
+    purge_calls: list[tuple[datetime, int]] = field(default_factory=list)  # time, requests so far
+
+    def save_run(self, record: dict[str, Any], fetched: FetchTimes) -> None:
+        if self.fail_on == "save":
+            raise DatabaseError("database is down")
+        self.saved.append((record, fetched))
+
+    def purge(self, now: datetime) -> dict[str, int]:
+        self.purge_calls.append((now, len(self.world.requests)))
+        if self.fail_on == "purge":
+            raise DatabaseError("database is down")
+        return self.purged
+
+
+@dataclass
 class Setup:
     world: World
     quota: QuotaTracker
     clock: FakeClock
     pauses: list[float]
     collector: Collector
+    store: FakeStore  # unused when a test passes its own store
 
 
-def make(tmp_path: Path, *videos: FakeVideo, quota: QuotaTracker | None = None) -> Setup:
+def make(
+    tmp_path: Path,
+    *videos: FakeVideo,
+    quota: QuotaTracker | None = None,
+    store: RunStore | None = None,
+) -> Setup:
     world = World(list(videos))
     quota = quota or QuotaTracker()
     clock = FakeClock()
@@ -138,6 +172,7 @@ def make(tmp_path: Path, *videos: FakeVideo, quota: QuotaTracker | None = None) 
         "fake-key", quota, httpx.Client(transport=httpx.MockTransport(world.handler))
     )
     ticks = itertools.count()
+    fake_store = FakeStore(world)
     collector = Collector(
         client,
         world,
@@ -146,8 +181,9 @@ def make(tmp_path: Path, *videos: FakeVideo, quota: QuotaTracker | None = None) 
         clock=clock,
         sleep=pauses.append,
         timer=lambda: float(next(ticks)),
+        store=store or fake_store,
     )
-    return Setup(world, quota, clock, pauses, collector)
+    return Setup(world, quota, clock, pauses, collector, fake_store)
 
 
 def ids(n: int) -> list[str]:
@@ -318,6 +354,83 @@ def test_recent_run_files_are_kept(tmp_path: Path) -> None:
     s.clock.now = START + timedelta(days=5)
     s.collector.collect("Phone")
     assert first.exists()
+
+
+# --- saving to the database (ADR-0003) ------------------------------------------
+
+
+def test_the_database_gets_the_same_record_as_the_run_file(tmp_path: Path) -> None:
+    a, b = ids(2)
+    s = make(tmp_path, FakeVideo(a), FakeVideo(b, comments="disabled", transcript="blocked"))
+    run = s.collector.collect("Phone", ["camera"])
+    ((record, _),) = s.store.saved
+    assert record == json.loads(run.path.read_text(encoding="utf-8"))
+
+
+def test_cached_parts_keep_their_real_fetch_time(tmp_path: Path) -> None:
+    a, b = ids(2)
+    s = make(tmp_path, FakeVideo(a), FakeVideo(b, comments="500", transcript="blocked"))
+    s.collector.collect("Phone")
+    s.clock.now = START + timedelta(days=3)
+    s.collector.collect("Phone")
+
+    first, second = (fetched for _, fetched in s.store.saved)
+    assert first == {}  # all fetched by the run itself: the store uses the run's start
+    # b's failures were not cached, so the second run asked again and lists only a's parts.
+    assert second == {("comments", a): START, ("transcript", a): START}
+
+
+def test_database_is_purged_before_any_request(tmp_path: Path) -> None:
+    s = make(tmp_path, FakeVideo(ids(1)[0]))
+    s.store.purged = {"comments": 4, "videos": 1}
+    run = s.collector.collect("Phone")
+    assert s.store.purge_calls == [(START, 0)]
+    assert run.summary.counts["db_rows_purged"] == 5
+
+
+def test_a_failed_save_keeps_the_run_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    s = make(tmp_path, FakeVideo(ids(1)[0]))
+    s.store.fail_on = "save"
+    with caplog.at_level(logging.INFO), pytest.raises(DatabaseError, match="database is down"):
+        s.collector.collect("Phone")
+    (path,) = (tmp_path / "runs" / "phone").iterdir()
+    assert len(json.loads(path.read_text(encoding="utf-8"))["videos"]) == 1
+    assert "launch_radar.quota" in {r.name for r in caplog.records}  # usage is still logged
+
+
+def test_a_dead_database_stops_the_run_for_free(tmp_path: Path) -> None:
+    s = make(tmp_path, FakeVideo(ids(1)[0]))
+    s.store.fail_on = "purge"
+    with pytest.raises(DatabaseError):
+        s.collector.collect("Phone")
+    assert s.world.requests == s.world.transcript_calls == []
+    assert (s.quota.search_calls_used, s.quota.units_used) == (0, 0)
+    assert not (tmp_path / "runs").exists()
+
+
+def test_collected_runs_come_back_from_the_real_database(tmp_path: Path, built_db: Engine) -> None:
+    store = Store(built_db)
+    c, a, b = reversed(ids(3))  # search order is not ID order
+    s = make(
+        tmp_path, FakeVideo(c), FakeVideo(a, comments="disabled"),
+        FakeVideo(b, transcript="no_captions"), store=store,
+    )
+    s.collector.collect("Phone", ["camera"])
+    s.clock.now = START + timedelta(days=3)
+    run = s.collector.collect("Phone", ["camera"])  # comments and transcripts from the cache
+
+    back = store.load_run("Phone")
+    assert back is not None
+    record = json.loads(run.path.read_text(encoding="utf-8"))
+    assert [v["details"]["video_id"] for v in back["videos"]] == [c, a, b]
+    assert back["videos"] == record["videos"]
+    assert back["summary"] == record["summary"]
+    with built_db.connect() as connection:
+        times = [*connection.scalars(select(CommentRow.fetched_at)),
+                 *connection.scalars(select(TranscriptRow.fetched_at))]
+    assert times == [START] * 4  # 2 comments, 2 transcripts: not the second run's time
 
 
 # --- small helpers -------------------------------------------------------------

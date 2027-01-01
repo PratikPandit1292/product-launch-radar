@@ -15,6 +15,11 @@ Every pull request adds one line under **[Unreleased]**.
   report cards) into the database through the new `db/store.py`, with their original dates so
   the 30-day deletion stays right; migration 0002 (M4 step 2, part 1).
 
+### Changed
+- `launch-radar collect` also saves each run to the database, so it now needs `DATABASE_URL`.
+  The database is checked before any quota is spent. Run files are still written, for the
+  evaluation tools (M4 step 2, part 2).
+
 ## [0.3.0] - 2026-12-30: M3, aggregation and evaluation
 
 Summary and numbers: `docs/05-project/m3-summary.md`.
