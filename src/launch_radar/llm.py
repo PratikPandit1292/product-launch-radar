@@ -2,7 +2,8 @@
 
 - `LLMClient`: what a provider adapter (Groq, later Gemini) must offer. The rest of the
   code only talks to this shape, so providers can be swapped or compared freely.
-- `Pacer`: keeps calls at least `min_interval_s` apart, to stay under per-minute limits.
+- `Pacer`: keeps calls at least `min_interval_s` apart, to stay under per-minute limits, also
+  when several threads share a provider (M4, `parallel.calls_in_order()`).
 - `call_with_backoff()`: what to do when a call fails. A short "slow down" is waited out;
   a long one (the free limit is used up) stops this provider for the run, because the
   project never pays and never sleeps for hours (NFR-06). Server errors get 2, 4, 8 s waits.
@@ -17,13 +18,15 @@ Failures raise an `LLMError`; the caller logs it and moves on (NFR-04).
 
 from __future__ import annotations
 
+import copy
 import logging
 import random
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Generic, Literal, Protocol, TypeVar
+from typing import Any, Generic, Literal, Protocol, TypeVar, runtime_checkable
 
 from launch_radar import prompts
 from launch_radar.extraction import (
@@ -133,7 +136,16 @@ class ExtractionFailedError(LLMError):
 
 
 class Pacer:
-    """Waits, if needed, so calls start at least `min_interval_s` apart."""
+    """Waits, if needed, so calls start at least `min_interval_s` apart, in every thread.
+
+    Threads that share a provider share its pacer and take turns at the gate. Nothing is held
+    while a call is running. Two things keep other threads away from the provider:
+
+    - `hold()`: a call was rate limited. No new call starts until it has tried again, and
+      rate-limited calls try again in the order they were refused.
+    - `close()`: the provider must not be used any more. Every waiting and later `wait()`
+      raises that error instead of letting a call start.
+    """
 
     def __init__(
         self,
@@ -147,13 +159,68 @@ class Pacer:
         self._timer = timer
         self._sleep = sleep
         self._last: float | None = None
+        self._changed = threading.Condition()  # guards everything below, never held in a sleep
+        self._at_gate = False  # a thread is sleeping out the gap before its start
+        self._held: list[int] = []  # rate-limited calls that must go first, in order
+        self._tickets = 0
+        self._closed: LLMError | None = None
 
-    def wait(self) -> None:
-        if self._last is not None:
-            gap = self._timer() - self._last
-            if gap < self.min_interval_s:
-                self._sleep(self.min_interval_s - gap)
-        self._last = self._timer()
+    def wait(self, ticket: int | None = None) -> None:
+        """Return when a call may start. `ticket` comes from `hold()`, for a second try."""
+        while True:
+            with self._changed:
+                self._changed.wait_for(
+                    lambda: self._closed is not None
+                    or (not self._at_gate and self._is_next(ticket))
+                )
+                if self._closed is not None:
+                    raise copy.copy(self._closed)  # each thread raises its own
+                self._at_gate = True
+            rested = False
+            try:
+                if self._last is not None:
+                    gap = self._timer() - self._last
+                    if gap < self.min_interval_s:
+                        self._sleep(self.min_interval_s - gap)
+                rested = True
+            finally:
+                with self._changed:
+                    self._at_gate = False
+                    self._changed.notify_all()
+                    # While this thread slept, a call may have been held or the pacer closed.
+                    started = rested and self._closed is None and self._is_next(ticket)
+                    if started:
+                        self._last = self._timer()
+                        if ticket in self._held:
+                            self._held.remove(ticket)
+            if started:
+                return
+
+    def _is_next(self, ticket: int | None) -> bool:
+        return not self._held or self._held[0] == ticket
+
+    def hold(self, ticket: int | None = None) -> int:
+        """Keep new calls back until this rate-limited call has started again with the
+        returned ticket, or given it up with `release()`."""
+        with self._changed:
+            if ticket is None:
+                self._tickets += 1
+                ticket = self._tickets
+            self._held = sorted({*self._held, ticket})
+            return ticket
+
+    def release(self, ticket: int) -> None:
+        with self._changed:
+            if ticket in self._held:
+                self._held.remove(ticket)
+                self._changed.notify_all()
+
+    def close(self, error: LLMError) -> None:
+        """Let no call start any more; the first reason is kept."""
+        with self._changed:
+            if self._closed is None:
+                self._closed = error
+            self._changed.notify_all()
 
 
 def call_with_backoff(
@@ -171,30 +238,40 @@ def call_with_backoff(
     """One call, retried on rate limits and server errors; other errors are raised at once."""
     if max_attempts < 1:
         raise ValueError("max_attempts must be at least 1")
-    for attempt in range(1, max_attempts + 1):
-        if pacer is not None:
-            pacer.wait()
-        try:
-            return client.complete(system, turns, schema)
-        except RateLimitedError as exc:
-            if exc.wait_s is not None and exc.wait_s > max_wait_s:
-                raise ProviderExhaustedError(
-                    f"{client.provider}: free limit used up (asked to wait {exc.wait_s:.0f} s); "
-                    "not using it again in this run"
-                ) from None
-            if attempt == max_attempts:
-                raise ProviderExhaustedError(
-                    f"{client.provider}: still rate limited after {max_attempts} tries; "
-                    "not using it again in this run"
-                ) from None
-            delay = exc.wait_s if exc.wait_s is not None else _backoff(attempt, jitter)
-            logger.warning("%s; waiting %.1f s (try %d of %d)", exc, delay, attempt, max_attempts)
-        except ProviderUnavailableError as exc:
-            if attempt == max_attempts:
-                raise
-            delay = _backoff(attempt, jitter)
-            logger.warning("%s; waiting %.1f s (try %d of %d)", exc, delay, attempt, max_attempts)
-        sleep(delay)
+    ticket: int | None = None  # set while this call is rate limited, so it goes first
+    try:
+        for attempt in range(1, max_attempts + 1):
+            if pacer is not None:
+                pacer.wait(ticket)
+            try:
+                return client.complete(system, turns, schema)
+            except RateLimitedError as exc:
+                if exc.wait_s is not None and exc.wait_s > max_wait_s:
+                    raise ProviderExhaustedError(
+                        f"{client.provider}: free limit used up (asked to wait "
+                        f"{exc.wait_s:.0f} s); not using it again in this run"
+                    ) from None
+                if attempt == max_attempts:
+                    raise ProviderExhaustedError(
+                        f"{client.provider}: still rate limited after {max_attempts} tries; "
+                        "not using it again in this run"
+                    ) from None
+                if pacer is not None:
+                    ticket = pacer.hold(ticket)
+                delay = exc.wait_s if exc.wait_s is not None else _backoff(attempt, jitter)
+                problem: LLMError = exc
+            except ProviderUnavailableError as exc:
+                if attempt == max_attempts:
+                    raise
+                delay = _backoff(attempt, jitter)
+                problem = exc
+            logger.warning(
+                "%s; waiting %.1f s (try %d of %d)", problem, delay, attempt, max_attempts
+            )
+            sleep(delay)
+    finally:
+        if pacer is not None and ticket is not None:
+            pacer.release(ticket)
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -255,11 +332,24 @@ class AllProvidersDownError(LLMError):
     """Every provider is used up or has a rejected key: nothing more can be done this run."""
 
 
+class CallsStoppedError(LLMError):
+    """The run is stopping (Ctrl+C, a database error): no new call may start."""
+
+
+@runtime_checkable
+class Stoppable(Protocol):
+    """A worker whose calls can be stopped: later ones raise `error` instead of starting."""
+
+    def stop(self, error: LLMError) -> None: ...
+
+
 class Failover(Generic[W]):
     """Runs a task with the first usable provider's worker (an `Extractor`, a comment
-    classifier, ...).
+    classifier, ...). Tasks may run in several threads at once.
 
-    - Free limit used up, or key rejected: that provider is not used again this run.
+    - Free limit used up, or key rejected: that provider is not used again this run. Calls
+      already sent to it may fail too, and then also move to the next provider; calls still
+      waiting for their turn move without being sent.
     - Server problem (after its own retries): only this task moves to the next provider.
     - Answer never fits the form, or the request is refused: the error is raised (no failover).
     """
@@ -269,24 +359,41 @@ class Failover(Generic[W]):
             raise ValueError("at least one provider is needed")
         self._workers = list(workers)
         self._down: dict[str, str] = {}
+        self._lock = threading.Lock()  # guards `_down`; never held during a task
 
     def call(self, source_id: str, task: Callable[[W], T]) -> T:
         unavailable: ProviderUnavailableError | None = None
         for name, worker in self._workers:
-            if name in self._down:
-                continue
+            with self._lock:
+                if name in self._down:
+                    continue
             try:
                 return task(worker)
             except (ProviderExhaustedError, ProviderAuthError) as exc:
-                self._down[name] = str(exc)
-                logger.warning("%s; not using %s again in this run", exc, name)
+                self._mark_down(name, worker, exc)
             except ProviderUnavailableError as exc:
                 unavailable = exc
                 logger.warning("%s: %s; trying the next provider for this task", source_id, exc)
-        if len(self._down) == len(self._workers):
-            raise AllProvidersDownError("; ".join(self._down.values()))
+        with self._lock:
+            if len(self._down) == len(self._workers):
+                raise AllProvidersDownError("; ".join(self._down[n] for n, _ in self._workers))
         assert unavailable is not None  # every provider was either down or unavailable
         raise unavailable
+
+    def _mark_down(self, name: str, worker: W, error: LLMError) -> None:
+        with self._lock:
+            if name in self._down:
+                return
+            self._down[name] = str(error)
+        if isinstance(worker, Stoppable):
+            worker.stop(error)
+        logger.warning("%s; not using %s again in this run", error, name)
+
+    def stop(self) -> None:
+        """Let no new call start, with any provider: the run is stopping."""
+        for _, worker in self._workers:
+            if isinstance(worker, Stoppable):
+                worker.stop(CallsStoppedError("the run was stopped"))
 
 
 # --- extraction --------------------------------------------------------------------
@@ -342,6 +449,10 @@ class Extractor:
         self._schema = extraction_json_schema()
         self._system = prompts.build_system_prompt(self._schema, prompt_version)
         self._prompt_version = prompt_version
+
+    def stop(self, error: LLMError) -> None:
+        """Let no new call start: each raises `error` instead (`llm.Stoppable`)."""
+        self._pacer.close(error)
 
     def extract(
         self,

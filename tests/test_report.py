@@ -1,5 +1,9 @@
+import _thread
 import json
 import os
+import re
+import threading
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -11,6 +15,7 @@ from launch_radar.config import Settings
 from launch_radar.db.store import Store
 from launch_radar.extraction import ExtractionFormatError, parse_json_form
 from launch_radar.llm import LLMReply, LLMRequestError, ProviderExhaustedError, Turn
+from launch_radar.parallel import LLM_WORKERS
 from launch_radar.prompts import SUMMARY_PROMPT_VERSION
 from launch_radar.report import (
     MAX_POINTS,
@@ -410,11 +415,12 @@ class FakeLLM:
 
 
 def builder(store: ReportStore, folder: Path, *clients: FakeLLM,
-            lines: list[str] | None = None) -> ReportBuilder:
+            lines: list[str] | None = None, workers: int = 1) -> ReportBuilder:
     writers = [(c.name, CardWriter(c, sleep=lambda s: None, jitter=lambda: 0.0))
                for c in clients]
     return ReportBuilder(writers, store=store, reports_dir=folder, clock=lambda: NOW,
-                         progress=(lines.append if lines is not None else lambda line: None))
+                         progress=(lines.append if lines is not None else lambda line: None),
+                         workers=workers)
 
 
 def test_report_writes_cards_and_markdown(grouped_store: MemoryStore, tmp_path: Path) -> None:
@@ -487,6 +493,98 @@ def test_backup_and_notes(grouped_store: MemoryStore, tmp_path: Path) -> None:
     assert result.cards_new == ["camera", "battery"]
     assert "camera: dislikes: unknown source IDs dropped: C77" in result.notes
     assert any("have no standard topic yet" in n for n in result.notes)  # from totals
+
+
+class ThreadLLM(FakeLLM):
+    """Runs `handle(topic number)` before answering; it may block or raise."""
+
+    def __init__(self, name: str, handle: Callable[[int], None]) -> None:
+        super().__init__(name)
+        self.handle = handle
+
+    def complete(self, system: str, turns: list[Turn], schema: dict[str, Any]) -> LLMReply:
+        topic = re.search(r"Topic: topic(\d)", turns[0].text)
+        assert topic is not None
+        reply = super().complete(system, turns, schema)
+        self.handle(int(topic.group(1)))
+        return reply
+
+
+@pytest.fixture
+def eight_topics() -> MemoryStore:
+    """One comment for each of topic0 to topic7."""
+    store = MemoryStore()
+    names = [f"topic{n}" for n in range(8)]
+    store.add_comments(PRODUCT, "v1", [
+        row(f"c{n}", "negative", [(name, "negative")]) for n, name in enumerate(names)])
+    made = NOW.isoformat()
+    topic_map = TopicMap(PRODUCT, {n: [n] for n in names}, [], "gemini:m", "t1", made, made)
+    store.save_topic_map(topic_map.to_record())
+    return store
+
+
+def test_cards_are_in_topic_order_however_the_calls_finish(
+    eight_topics: MemoryStore, tmp_path: Path
+) -> None:
+    finished = [threading.Event() for _ in range(8)]
+
+    def check(n: int) -> None:
+        if n == 2:
+            raise LLMRequestError("gemini: refused")
+
+    def backwards(n: int) -> None:
+        """Each group of 4 calls finishes last one first, which needs 4 at the same time."""
+        if n % 4 != 3:
+            assert finished[n + 1].wait(10)
+        finished[n].set()
+        check(n)
+
+    seen = []
+    for workers, handle in ((1, check), (LLM_WORKERS, backwards)):
+        lines: list[str] = []
+        eight_topics.cards.clear()
+        result = builder(eight_topics, tmp_path, ThreadLLM("gemini", handle), lines=lines,
+                         workers=workers).run(PRODUCT)
+        seen.append((result, lines, eight_topics.cards[PRODUCT],
+                     result.path.read_text(encoding="utf-8")))
+    assert seen[0] == seen[1]
+    assert seen[1][0].cards_new == [f"topic{n}" for n in range(8) if n != 2]
+    assert seen[1][0].failed == {"topic2": "gemini: refused"}
+
+
+def test_providers_out_or_ctrl_c_while_cards_are_in_flight(
+    eight_topics: MemoryStore, tmp_path: Path
+) -> None:
+    last_done = threading.Event()
+
+    def used_up(n: int) -> None:
+        if n == 3:
+            last_done.set()
+        else:
+            assert last_done.wait(10)
+            raise ProviderExhaustedError("used up")
+
+    lines: list[str] = []
+    llm = ThreadLLM("gemini", used_up)
+    result = builder(eight_topics, tmp_path, llm, lines=lines, workers=LLM_WORKERS).run(PRODUCT)
+    assert (result.cards_new, result.stopped) == (["topic3"], "used up")
+    assert list(result.failed) == [f"topic{n}" for n in range(8) if n != 3]
+    assert lines == ["[1/8] topic0: not done, used up",
+                     "[4/8] topic3: new card (gemini:gemini-model)"]
+    assert len(llm.calls) <= LLM_WORKERS + 1
+
+    release = threading.Event()
+
+    def interrupted(n: int) -> None:
+        if n == 4:  # topic3 is saved, so topic4 is among the first calls
+            _thread.interrupt_main()
+        release.wait(30)
+
+    with pytest.raises(KeyboardInterrupt):
+        builder(eight_topics, tmp_path, ThreadLLM("gemini", interrupted),
+                workers=LLM_WORKERS).run(PRODUCT)
+    release.set()
+    assert [c["topic"] for c in eight_topics.cards[PRODUCT]] == ["topic3"]  # unchanged
 
 
 def test_report_errors(store: MemoryStore, tmp_path: Path) -> None:

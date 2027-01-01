@@ -1,5 +1,8 @@
+import _thread
 import json
 import re
+import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +32,7 @@ from launch_radar.llm import (
     ProviderUnavailableError,
     Turn,
 )
+from launch_radar.parallel import LLM_WORKERS
 from launch_radar.preprocess import PreparedComment
 from launch_radar.prompts import COMMENT_PROMPT_VERSION
 
@@ -90,6 +94,7 @@ class FakeStore:
         self.purged = purged or {}
         self.purged_at: list[datetime] = []
         self.loads = 0
+        self.saved = threading.Event()  # set by the first save
         self.saves: list[dict[str, Any]] = []
 
     def load_extractions(self, product: str) -> list[dict[str, Any]]:
@@ -109,6 +114,7 @@ class FakeStore:
         if record["video_id"] == self.fail_on:
             raise DatabaseError("cannot connect")
         self.saves.append(record)
+        self.saved.set()
         ok = [r for r in record["comments"] if r["status"] == "ok"]
         for row in ok:
             self.rows[row["comment_id"]] = {
@@ -144,7 +150,8 @@ def source(**counts: int) -> RunComments:
 
 
 def runner(tmp_path: Path, *clients: FakeLLM, lines: list[str] | None = None,
-           batch_size: int = 50, store: CommentStore | None = None) -> CommentRunner:
+           batch_size: int = 50, store: CommentStore | None = None,
+           workers: int = 1) -> CommentRunner:  # 1: scripted answers are used in call order
     return CommentRunner(
         [classifier(c) for c in clients],
         store=store or FakeStore(),
@@ -153,6 +160,7 @@ def runner(tmp_path: Path, *clients: FakeLLM, lines: list[str] | None = None,
         clock=lambda: NOW,
         timer=lambda: 0.0,
         progress=(lines if lines is not None else []).append,
+        workers=workers,
     )
 
 
@@ -459,6 +467,123 @@ def test_long_comments_are_cut_in_the_prompt(tmp_path: Path) -> None:
     main = FakeLLM("gemini")
     runner(tmp_path, main).run(RunComments("Phone X", Path("r.json"), {"v1": [long]}, {}, {}))
     assert "[...]" in main.calls[0][0].text
+
+
+# --- several calls at the same time (NFR-01) -----------------------------------------
+
+
+class ThreadLLM(FakeLLM):
+    """Runs `handle(video, first comment number)` before answering; it may block or raise."""
+
+    def __init__(self, name: str, handle: Callable[[str, int], None]) -> None:
+        super().__init__(name)
+        self.handle = handle
+        self.asked: list[tuple[str, int]] = []
+
+    def complete(self, system: str, turns: list[Turn], schema: dict[str, Any]) -> LLMReply:
+        title = re.search(r"title (v\d+)", turns[0].text)
+        first = re.search(r"1\. comment (\d+) text", turns[0].text)
+        assert title is not None and first is not None
+        key = (title.group(1), int(first.group(1)))
+        self.asked.append(key)
+        self.handle(*key)
+        return super().complete(system, turns, schema)
+
+
+def test_labels_are_in_run_order_however_the_calls_finish(tmp_path: Path) -> None:
+    run = source(v1=6, v2=1, v3=4, v4=3)
+    order = [("v1", 0), ("v1", 2), ("v1", 4), ("v2", 0), ("v3", 0), ("v3", 2), ("v4", 0),
+             ("v4", 2)]
+    finished = [threading.Event() for _ in order]
+
+    def check(video: str, first: int) -> None:
+        if (video, first) == ("v3", 0):
+            raise LLMRequestError("gemini: refused")
+
+    def backwards(video: str, first: int) -> None:
+        """Each group of 4 calls finishes last one first, which needs 4 at the same time."""
+        n = order.index((video, first))
+        if n % 4 != 3:
+            assert finished[n + 1].wait(10)
+        finished[n].set()
+        check(video, first)
+
+    seen = []
+    for workers, handle in ((1, check), (LLM_WORKERS, backwards)):
+        store = FakeStore()
+        lines: list[str] = []
+        summary = runner(tmp_path, ThreadLLM("gemini", handle), lines=lines, batch_size=2,
+                         store=store, workers=workers).run(run)
+        seen.append((summary, lines, store.saves))
+    assert seen[0] == seen[1]
+    assert [s["video_id"] for s in seen[1][2]] == ["v1", "v2", "v3", "v4"]
+    assert [r["comment_id"] for r in seen[1][2][0]["comments"]] == [f"v1-c00{i}" for i in range(6)]
+    assert seen[1][0].failed == ["v3 (2 comments): gemini: refused"]
+
+
+def test_main_used_up_while_calls_are_in_flight(tmp_path: Path) -> None:
+    together = threading.Barrier(LLM_WORKERS)
+
+    def used_up(video: str, first: int) -> None:
+        together.wait(10)
+        raise ProviderExhaustedError("gemini: used up")
+
+    main, backup = ThreadLLM("gemini", used_up), ThreadLLM("groq", lambda video, first: None)
+    store = FakeStore()
+    summary = runner(tmp_path, main, backup, batch_size=2, store=store, workers=LLM_WORKERS).run(
+        source(v1=10, v2=10))
+    assert len(main.asked) == LLM_WORKERS  # only the calls already sent
+    assert summary.batches_by_model == {"groq:groq-model": 10}
+    assert (summary.counts["comments_ok"], summary.stopped) == (20, "")
+
+
+def test_answers_that_arrive_after_the_stop_are_saved(tmp_path: Path) -> None:
+    third_done = threading.Event()
+
+    def handle(video: str, first: int) -> None:
+        if video == "v3":
+            third_done.set()
+        elif video != "v1":
+            assert third_done.wait(10)
+            raise ProviderExhaustedError("used up")
+
+    store = FakeStore()
+    lines: list[str] = []
+    llm = ThreadLLM("gemini", handle)
+    summary = runner(tmp_path, llm, lines=lines, store=store, workers=LLM_WORKERS).run(
+        source(**{f"v{n}": 2 for n in range(1, 21)}))
+    assert [s["video_id"] for s in store.saves] == ["v1", "v3"]
+    assert lines == ["[1/20] v1: ok, 2/2 new comments labelled", "[2/20] v2: not done (used up)",
+                     "[3/20] v3: ok, 2/2 new comments labelled"]
+    assert (summary.counts["videos_ok"], summary.counts["videos_not_done"]) == (2, 18)
+    assert summary.counts["comments_sent"] == 4
+    assert len(llm.asked) <= LLM_WORKERS + 2
+
+
+def test_a_database_error_or_ctrl_c_wastes_few_calls(tmp_path: Path) -> None:
+    run = source(**{f"v{n}": 2 for n in range(1, 31)})
+    store = FakeStore(fail_on="v2")
+    llm = ThreadLLM("gemini", lambda video, first: None)
+    with pytest.raises(DatabaseError):
+        runner(tmp_path, llm, store=store, workers=LLM_WORKERS).run(run)
+    assert [s["video_id"] for s in store.saves] == ["v1"]
+    assert len(llm.asked) <= 2 + 2 * LLM_WORKERS
+
+    release = threading.Event()
+
+    def handle(video: str, first: int) -> None:
+        if video == "v2":
+            assert store.saved.wait(10)
+            _thread.interrupt_main()
+        if video != "v1":
+            release.wait(30)
+
+    store, llm = FakeStore(), ThreadLLM("gemini", handle)
+    with pytest.raises(KeyboardInterrupt):
+        runner(tmp_path, llm, store=store, workers=LLM_WORKERS).run(run)
+    release.set()
+    assert [s["video_id"] for s in store.saves] == ["v1"]
+    assert len(llm.asked) <= 1 + LLM_WORKERS
 
 
 # --- reading a run -----------------------------------------------------------------

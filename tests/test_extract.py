@@ -1,4 +1,8 @@
+import _thread
 import json
+import re
+import threading
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -36,11 +40,13 @@ from launch_radar.groq_client import GroqClient
 from launch_radar.llm import (
     Extractor,
     LLMReply,
+    LLMRequestError,
     ProviderAuthError,
     ProviderExhaustedError,
     ProviderUnavailableError,
     Turn,
 )
+from launch_radar.parallel import LLM_WORKERS
 from launch_radar.preprocess import chunk_text
 from launch_radar.prompts import PROMPT_VERSION
 
@@ -110,6 +116,7 @@ class FakeStore:
         self.purged = purged or {}
         self.purged_at: list[datetime] = []
         self.loads = 0
+        self.saved = threading.Event()  # set by the first save
 
     def load_extractions(self, product: str) -> list[dict[str, Any]]:
         self.loads += 1
@@ -119,6 +126,7 @@ class FakeStore:
         if record["video_id"] == self.fail_on:
             raise DatabaseError("cannot connect")
         self.records[record["video_id"]] = record
+        self.saved.set()
 
     def purge(self, now: datetime) -> dict[str, int]:
         self.purged_at.append(now)
@@ -143,6 +151,7 @@ def runner(
     *clients: FakeLLM,
     lines: list[str] | None = None,
     store: ExtractionStore | None = None,
+    workers: int = 1,  # scripted answers are used in call order
 ) -> ExtractionRunner:
     log = lines if lines is not None else []
     return ExtractionRunner(
@@ -152,6 +161,7 @@ def runner(
         clock=lambda: NOW,
         timer=lambda: 0.0,
         progress=log.append,
+        workers=workers,
     )
 
 
@@ -567,6 +577,144 @@ def test_limit_and_chosen_videos(tmp_path: Path) -> None:
     assert summary.counts["videos_ok"] == 1
     assert summary.counts["not_in_run_file"] == 1
     assert list(store.records)[2:] == ["vid00000004"]
+
+
+# --- several calls at the same time (NFR-01) -----------------------------------------
+
+
+class ThreadLLM(FakeLLM):
+    """Answers by what `handle` returns for the video (its title) and part it is asked about."""
+
+    def __init__(self, name: str, handle: Callable[[str, int], str]) -> None:
+        super().__init__(name)
+        self.handle = handle
+        self.asked: list[tuple[str, int]] = []
+
+    def complete(self, system: str, turns: list[Turn], schema: dict[str, Any]) -> LLMReply:
+        title = re.search(r"vid\d{8}", turns[0].text)
+        part = re.search(r"part (\d+) of", turns[0].text)
+        assert title is not None
+        key = (title.group(), int(part.group(1)) if part else 1)
+        self.asked.append(key)
+        return LLMReply(self.handle(*key), self.name, self.model, 100, 20, 0.5)
+
+
+def named(number: int, text: str) -> VideoSource:
+    video_id = f"vid{number:08d}"
+    return VideoSource(video_id, video_id, "en", "auto", text)
+
+
+def test_results_are_in_run_order_however_the_calls_finish(tmp_path: Path) -> None:
+    run = videos(named(1, LONG), named(2, transcript(200)), named(3, LONG), named(4, GOOD))
+    order = [(1, 1), (1, 2), (1, 3), (2, 1), (3, 1), (3, 2), (3, 3), (4, 1)]
+    finished = [threading.Event() for _ in order]
+
+    def check(video_id: str, part: int) -> str:
+        if (video_id, part) == ("vid00000003", 2):
+            raise LLMRequestError("gemini: refused")
+        return answer("negative" if part == 2 else "positive", fake=part == 3)
+
+    def backwards(video_id: str, part: int) -> str:
+        """Each group of 4 calls finishes last one first, which needs 4 at the same time."""
+        n = order.index((int(video_id[3:]), part))
+        if n % 4 != 3:
+            assert finished[n + 1].wait(10)
+        finished[n].set()
+        return check(video_id, part)
+
+    assert LLM_WORKERS == 4
+    seen = []
+    for workers, handle in ((1, check), (LLM_WORKERS, backwards)):
+        lines: list[str] = []
+        store = FakeStore()
+        summary = runner(tmp_path, ThreadLLM("gemini", handle), lines=lines, store=store,
+                         workers=workers).run(run)
+        seen.append((summary, lines, list(store.records.items())))
+    assert seen[0] == seen[1]
+    assert [v for v, _ in seen[1][2]] == [v.video_id for v in run.videos]
+    assert seen[1][0].failed == ["vid00000003 part 2: gemini: refused"]
+
+
+def test_main_used_up_while_calls_are_in_flight(tmp_path: Path) -> None:
+    together = threading.Barrier(LLM_WORKERS)
+
+    def used_up(video_id: str, part: int) -> str:
+        together.wait(10)
+        raise ProviderExhaustedError("gemini: used up")
+
+    main = ThreadLLM("gemini", used_up)
+    backup = ThreadLLM("groq", lambda video_id, part: GOOD)
+    store = FakeStore()
+    summary = runner(tmp_path, main, backup, store=store, workers=LLM_WORKERS).run(
+        videos(*(named(n, LONG) for n in range(1, 5))))
+    assert len(main.asked) == LLM_WORKERS  # only the calls already sent
+    assert sorted(backup.asked) == [(f"vid{n:08d}", p) for n in range(1, 5) for p in (1, 2, 3)]
+    assert summary.pieces_by_model == {"groq:groq-model": 12}
+    assert (summary.counts["videos_ok"], summary.stopped) == (4, "")
+
+
+def test_answers_that_arrive_after_the_stop_are_saved(tmp_path: Path) -> None:
+    third_done = threading.Event()
+
+    def handle(video_id: str, part: int) -> str:
+        if video_id == "vid00000003":
+            third_done.set()
+        elif video_id != "vid00000001":
+            assert third_done.wait(10)
+            raise ProviderExhaustedError("used up")
+        return GOOD
+
+    llm = ThreadLLM("gemini", handle)
+    lines: list[str] = []
+    store = FakeStore()
+    summary = runner(tmp_path, llm, lines=lines, store=store, workers=LLM_WORKERS).run(
+        videos(*(named(n, transcript(200)) for n in range(1, 21))))
+    assert list(store.records) == ["vid00000001", "vid00000003"]
+    assert summary.stopped == "used up"
+    assert (summary.counts["videos_ok"], summary.counts["videos_not_done"]) == (2, 18)
+    assert len(llm.asked) <= LLM_WORKERS + 2  # the rest was never sent
+    assert [line.split(" (")[0] for line in lines] == [
+        "[1/20] en vid00000001: ok, 1/1 pieces, 1/1 quotes real",
+        "[2/20] en vid00000002: not done",
+        "[3/20] en vid00000003: ok, 1/1 pieces, 1/1 quotes real"]
+
+
+def test_a_database_error_wastes_few_calls(tmp_path: Path) -> None:
+    store = FakeStore(fail_on="vid00000002")
+    llm = ThreadLLM("gemini", lambda video_id, part: GOOD)
+    with pytest.raises(DatabaseError):
+        runner(tmp_path, llm, store=store, workers=LLM_WORKERS).run(
+            videos(*(named(n, transcript(200)) for n in range(1, 51))))
+    assert list(store.records) == ["vid00000001"]
+    assert len(llm.asked) <= 2 + 2 * LLM_WORKERS
+
+
+def test_ctrl_c_stops_at_once_and_sends_nothing_more(tmp_path: Path) -> None:
+    release = threading.Event()
+
+    def handle(video_id: str, part: int) -> str:
+        if video_id == "vid00000001":
+            return GOOD
+        if video_id == "vid00000003":
+            assert store.saved.wait(10)
+            _thread.interrupt_main()
+        release.wait(30)  # an answer that takes very long
+        return BAD  # would be asked again
+
+    llm = ThreadLLM("gemini", handle)
+    store = FakeStore()
+    started = runner(tmp_path, llm, store=store, workers=LLM_WORKERS)
+    with pytest.raises(KeyboardInterrupt):
+        started.run(videos(*(named(n, transcript(200)) for n in range(1, 11))))
+    assert list(store.records) == ["vid00000001"]
+    sent = len(llm.asked)
+    assert sent <= 1 + LLM_WORKERS
+    release.set()
+    for thread in threading.enumerate():
+        if thread.name == "llm-call":
+            thread.join(10)
+            assert not thread.is_alive()
+    assert len(llm.asked) == sent  # the bad answers were not asked again
 
 
 # --- cleaning up -------------------------------------------------------------------
