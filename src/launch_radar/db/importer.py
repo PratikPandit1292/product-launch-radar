@@ -17,9 +17,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from launch_radar.cache import JsonCache
+from launch_radar.cache import JsonCache, fetch_times
 from launch_radar.db import DatabaseError, DatabaseUnavailableError
-from launch_radar.db.store import FetchTimes, Store, parse_time
+from launch_radar.db.store import Store, parse_time
 
 logger = logging.getLogger(__name__)
 
@@ -32,20 +32,6 @@ class ImportResult:
     kept: list[str]  # files left out because the database already has something newer
     skipped: list[str]  # "file: reason"
     purged: dict[str, int]
-
-
-def _fetch_times(record: dict[str, Any], cache: JsonCache) -> FetchTimes:
-    """Run files do not say when cached parts were really fetched; the cache files do. Never
-    later than the start of the run, so nothing is kept longer than it may be."""
-    started = parse_time(record["summary"]["started_at"])
-    times: dict[tuple[str, str], datetime] = {}
-    for video in record["videos"]:
-        video_id = str(video["details"]["video_id"])
-        for kind, cached in (("comments", cache.load_comments(video_id)),
-                             ("transcript", cache.load_transcript(video_id))):
-            if cached is not None and started is not None:
-                times[kind, video_id] = min(cached.fetched_at, started)
-    return times
 
 
 class Importer:
@@ -84,7 +70,7 @@ class Importer:
         self._skipped.append(f"{path.as_posix()}: {reason}")
 
     def _run_file(self, path: Path, record: dict[str, Any]) -> None:
-        self._store.save_run(record, _fetch_times(record, self._cache))
+        self._store.save_run(record, fetch_times(record, self._cache))
         self._counts["runs"] += 1
 
     def _extraction_file(self, path: Path, record: dict[str, Any]) -> None:

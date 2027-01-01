@@ -198,3 +198,27 @@ class JsonCache:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.warning("Ignoring unreadable cache file %s (%r)", path, exc)
             return None
+
+
+def fetch_times(run: dict[str, Any], cache: JsonCache) -> dict[tuple[str, str], datetime]:
+    """When the "comments" and "transcript" of each video in a run file were really fetched,
+    by (kind, video ID). Parts that are not listed were fetched by the run itself.
+
+    A run file says so itself in `fetched_at`; for files from before that field, the cache
+    knows. Never later than the run's start, so nothing is kept longer than it may be.
+    """
+    started = datetime.fromisoformat(run["summary"]["started_at"])
+    recorded = run.get("fetched_at")
+    times: dict[tuple[str, str], datetime] = {}
+    if recorded is not None:
+        for kind in ("comments", "transcript"):
+            for video_id, time in recorded.get(kind, {}).items():
+                times[kind, video_id] = min(datetime.fromisoformat(time), started)
+        return times
+    for video in run["videos"]:
+        video_id = str(video["details"]["video_id"])
+        for kind, cached in (("comments", cache.load_comments(video_id)),
+                             ("transcript", cache.load_transcript(video_id))):
+            if cached is not None:
+                times[kind, video_id] = min(cached.fetched_at, started)
+    return times
