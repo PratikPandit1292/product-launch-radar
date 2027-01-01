@@ -189,16 +189,21 @@ def sheet_has_labels(path: Path) -> bool:
     return any(row.get("label") or row.get("overall") for row in rows)
 
 
-def purge_old_sheets(sheets_dir: Path, now: datetime, days: int = RETENTION_DAYS) -> bool:
-    """Delete the sheets (they hold YouTube text) 30 days after they were made (NFR-07)."""
+def sheets_expired(sheets_dir: Path, now: datetime, days: int = RETENTION_DAYS) -> bool:
+    """Whether the folder exists and its sheets were made more than `days` ago."""
     made = sheets_dir / MADE_FILE
     if not sheets_dir.is_dir():
         return False
     try:
         made_at = datetime.fromisoformat(json.loads(made.read_text(encoding="utf-8"))["made_at"])
-        expired = made_at < now - timedelta(days=days)
+        return made_at < now - timedelta(days=days)
     except (OSError, ValueError, KeyError, TypeError):
-        expired = True  # unknown age: treat as old
+        return True  # unknown age: treat as old
+
+
+def purge_old_sheets(sheets_dir: Path, now: datetime, days: int = RETENTION_DAYS) -> bool:
+    """Delete the sheets (they hold YouTube text) 30 days after they were made (NFR-07)."""
+    expired = sheets_expired(sheets_dir, now, days)
     if expired:
         shutil.rmtree(sheets_dir)
     return expired

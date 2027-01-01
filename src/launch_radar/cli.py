@@ -9,6 +9,8 @@
     launch-radar topics "iPhone 17"
     launch-radar totals "iPhone 17"
     launch-radar report "iPhone 17"
+    launch-radar run
+    launch-radar run --dry-run
     launch-radar db upgrade
     launch-radar db status
     launch-radar db import
@@ -18,12 +20,14 @@ Exit codes (the scheduler at M4 relies on them):
        28 days, so there was nothing to do; watch: saved or listed; extract and comments: every
        chosen video was handled, even if some pieces or batches failed: they are listed;
        topics: the mapping was saved, or was already up to date; totals: the counts were saved;
-       report: the report was saved, even if some topic cards failed: they are listed)
+       report: the report was saved, even if some topic cards failed: they are listed;
+       run: everything due was done, nothing was due, or another run is still busy)
     1  the run failed: not enough quota, YouTube refused the request, no connection, an
        unreadable run file, or (extract, comments) every LLM provider ran out before the end,
        (topics) no LLM answer could be used, or --move named something that does not exist,
        (report) every LLM provider ran out before the last card (the report is saved), or
-       the database cannot be reached, is not up to date or refused the change
+       the database cannot be reached, is not up to date or refused the change,
+       or (run) at least one product has to be tried again
     2  the command was used wrongly: no API key, an empty product name, (watch) no launch
        date or one whose 28 days are already over, (history) no runs yet, (extract,
        comments) no run for the product yet, (topics, totals, report) nothing labelled
@@ -34,15 +38,21 @@ Error messages are one line and never contain the API key.
 from __future__ import annotations
 
 import argparse
+import logging
+import signal
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import fields
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, Protocol, TextIO, TypeVar
+from types import FrameType
+from typing import Any, Protocol, TextIO, TypeVar, cast
 
 import httpx
 
 from launch_radar.cache import JsonCache
+from launch_radar.cleanup import clean_up
 from launch_radar.collector import DEFAULT_RUNS_DIR, Collector, RunResult
 from launch_radar.comments import (
     CommentSummary,
@@ -51,6 +61,7 @@ from launch_radar.comments import (
     run_comments_from_record,
 )
 from launch_radar.config import Settings
+from launch_radar.daily import DailyRun, Step, Steps, due_products
 from launch_radar.db import (
     DatabaseError,
     DatabaseStatus,
@@ -72,7 +83,7 @@ from launch_radar.extract import (
     run_videos_from_record,
 )
 from launch_radar.llm import LLMError
-from launch_radar.logging_setup import setup_logging
+from launch_radar.logging_setup import LOG_FORMAT, setup_logging
 from launch_radar.quota import QuotaExceededError, QuotaTracker, quota_day_start
 from launch_radar.report import NoTopicsError, ReportResult, default_report_builder
 from launch_radar.topics import (
@@ -254,6 +265,12 @@ def build_parser() -> argparse.ArgumentParser:
         "history", help="list a product's collection runs, newest first, failed ones too"
     )
     history.add_argument("product", help='product name, e.g. "iPhone 17"')
+    run = commands.add_parser(
+        "run", help="do everything that is due today for every watched product (the scheduler)"
+    )
+    run.add_argument(
+        "--dry-run", action="store_true", help="only say what is due; change nothing"
+    )
     db = commands.add_parser("db", help="set up or check the PostgreSQL database")
     db.add_argument(
         "action",
@@ -367,6 +384,8 @@ def main(
     ] = default_report_builder,
     open_store: OpenStore = open_store,
     today: Callable[[], date] = date.today,
+    data_dir: Path = DEFAULT_DATA_DIR,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> int:
     out = out or sys.stdout
     err = err or sys.stderr
@@ -378,6 +397,38 @@ def main(
         return run_db(args.action, settings, out, err, args.data)
     if args.command == "watch" and args.product is None:
         return list_products(args, settings, open_store, today(), out, err)
+    day = today()
+
+    def command(args: argparse.Namespace, name: str, out: TextIO, err: TextIO) -> int:
+        """A command that is also a step of `run`."""
+        if args.command == "extract":
+            return run_extract(args, name, settings, make_runner, open_store, runs_dir, out, err)
+        if args.command == "comments":
+            return run_comments(
+                args, name, settings, make_comment_runner, open_store, runs_dir, out, err
+            )
+        if args.command == "topics":
+            return run_topics(args, name, settings, make_topic_merger, open_store, out, err)
+        if args.command == "totals":
+            return run_totals(name, settings, count_totals, open_store, out, err)
+        if args.command == "report":
+            return run_report(name, settings, make_report_builder, open_store, out, err)
+        return run_collect(args, name, settings, make_collector, open_store, day, out, err)
+
+    if args.command == "run":
+        if args.dry_run:
+            return show_due(settings, open_store, day, out, err)
+
+        def steps(out: TextIO, err: TextIO) -> Steps:
+            def step(command_name: str) -> Step:
+                return lambda name: command(
+                    build_parser().parse_args([command_name, "--", name]), name, out, err)
+
+            return Steps(*(step(field.name) for field in fields(Steps)))
+
+        with _log_file(data_dir / "logs", clock()) as log:
+            return run_due(settings, steps, open_store, day, data_dir, clock,
+                           cast(TextIO, Tee(log, out)), cast(TextIO, Tee(log, err)))
     product = " ".join(args.product.split())
     if not product:
         print("Error: product name cannot be empty", file=err)
@@ -386,19 +437,7 @@ def main(
         return run_watch(args, product, settings, open_store, today(), out, err)
     if args.command == "history":
         return run_history(product, settings, open_store, out, err)
-    if args.command == "extract":
-        return run_extract(args, product, settings, make_runner, open_store, runs_dir, out, err)
-    if args.command == "comments":
-        return run_comments(
-            args, product, settings, make_comment_runner, open_store, runs_dir, out, err
-        )
-    if args.command == "topics":
-        return run_topics(args, product, settings, make_topic_merger, open_store, out, err)
-    if args.command == "totals":
-        return run_totals(product, settings, count_totals, open_store, out, err)
-    if args.command == "report":
-        return run_report(product, settings, make_report_builder, open_store, out, err)
-    return run_collect(args, product, settings, make_collector, open_store, today(), out, err)
+    return command(args, product, out, err)
 
 
 def _window_text(product: WatchedProduct, today: date) -> str:
@@ -974,6 +1013,113 @@ def run_report(
         return EXIT_OK
 
     return _with_store(settings, open_store, err, work)
+
+
+class Tee:
+    """Writes to the log file and, if there is one, the terminal. Started by Windows Task
+    Scheduler there is no terminal, and an old one may not know every letter of a title."""
+
+    def __init__(self, log: TextIO, terminal: TextIO | None) -> None:
+        self._log = log
+        self._terminal = terminal
+
+    def write(self, text: str) -> int:
+        self._log.write(text)
+        if self._terminal is not None:
+            encoding = getattr(self._terminal, "encoding", None) or "utf-8"
+            self._terminal.write(text.encode(encoding, "replace").decode(encoding))
+        return len(text)
+
+    def flush(self) -> None:
+        self._log.flush()
+        if self._terminal is not None:
+            self._terminal.flush()
+
+
+@contextmanager
+def _log_file(folder: Path, now: datetime) -> Iterator[TextIO]:
+    """A new log in `data/logs`, which also gets every logged warning. It may hold video
+    titles, so the clean-up deletes it like other YouTube data."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{now.astimezone():%Y-%m-%dT%H-%M-%S}.log"
+    with path.open("a", encoding="utf-8", buffering=1) as log:
+        handler = logging.StreamHandler(log)
+        handler.setFormatter(logging.Formatter(LOG_FORMAT))
+        logging.getLogger().addHandler(handler)
+        try:
+            yield log
+        finally:
+            logging.getLogger().removeHandler(handler)
+
+
+@contextmanager
+def _ctrl_c() -> Iterator[Callable[[], bool]]:
+    """Tells whether Ctrl+C was pressed. Each step handles it by stopping itself, and without
+    this the run would simply go on with the next product."""
+    pressed: list[int] = []
+
+    def note(number: int, frame: FrameType | None) -> None:
+        pressed.append(number)
+        raise KeyboardInterrupt
+
+    before = signal.signal(signal.SIGINT, note)
+    try:
+        yield lambda: bool(pressed)
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+def show_due(
+    settings: Settings, open_store: OpenStore, today: date, out: TextIO, err: TextIO
+) -> int:
+    def work(store: Store) -> int:
+        due = due_products(store, today)
+        for product, _, todo in due:
+            print(f"{product.name} ({_window_text(product, today)}): {todo}", file=out)
+        if not due:
+            print("No watched products, so nothing is due.", file=out)
+        return EXIT_OK
+
+    return _with_store(settings, open_store, err, work)
+
+
+def run_due(
+    settings: Settings, steps: Callable[[TextIO, TextIO], Steps], open_store: OpenStore,
+    today: date, data_dir: Path, clock: Callable[[], datetime], out: TextIO, err: TextIO,
+) -> int:
+    def progress(line: str) -> None:
+        print(line, file=out, flush=True)
+
+    def work(store: Store) -> int:
+        with store.run_lock() as mine, _ctrl_c() as interrupted:
+            if not mine:
+                progress("Another run is still busy, so this one stops here.")
+                return EXIT_OK
+            progress(f"Clean-up    : {clean_up(store, data_dir, clock())} old items deleted")
+            due = due_products(store, today)
+            if not any(todo for _, _, todo in due):
+                progress("Nothing is due today.")
+            elif not settings.youtube_api_key:
+                print("Error: YOUTUBE_API_KEY is not set. Add it to .env (see .env.example)",
+                      file=err)
+                return EXIT_USAGE
+            elif not _llm_keys_ok(settings, err):
+                return EXIT_USAGE
+            failed = DailyRun(store, steps(out, err), progress=progress, clock=clock,
+                              interrupted=interrupted).run(due, today)
+            if interrupted():
+                print("Stopped. The next run goes on from here.", file=err)
+                return EXIT_FAILED
+            if failed:
+                print(f"Error: to be tried again: {', '.join(failed)}", file=err)
+                return EXIT_FAILED
+            return EXIT_OK
+
+    try:
+        return _with_store(settings, open_store, err, work)
+    except KeyboardInterrupt:
+        print("Stopped. The next run goes on from here.", file=err)
+        return EXIT_FAILED
 
 
 def print_db_status(s: DatabaseStatus, out: TextIO) -> None:

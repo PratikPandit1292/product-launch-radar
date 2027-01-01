@@ -4,6 +4,7 @@ from typing import Any
 import pytest
 from sqlalchemy import Engine, select
 
+from launch_radar.daily import Done
 from launch_radar.db import DatabaseError, connect, require_up_to_date
 from launch_radar.db.models import AspectScore, Comment, Extraction, Product, Run, Transcript, Video
 from launch_radar.db.store import Store, parse_time
@@ -379,3 +380,59 @@ def test_database_down_is_a_plain_error() -> None:
     with pytest.raises(DatabaseError, match="cannot connect") as caught:
         store.load_run("Phone X")
     assert "s3cret" not in str(caught.value)
+
+
+# --- what the scheduled runs have done -----------------------------------------------
+
+
+def monitoring_run(at: datetime) -> dict[str, Any]:
+    record = run(at)
+    record["summary"]["counts"]["monitoring_run"] = 1
+    return record
+
+
+def test_done_follows_the_newest_monitoring_run(store: Store) -> None:
+    assert store.load_done("Phone X") == Done()
+    store.save_run(run(DAY1))  # a one-time look is not monitoring
+    assert store.load_done("Phone X") == Done()
+
+    first, second = DAY1 + timedelta(hours=1), DAY2
+    store.save_run(monitoring_run(first))
+    assert store.load_done("Phone X") == Done(first)
+    store.mark_analysed("phone x", first, first)
+    store.mark_reported("Phone X", first, first)
+    assert store.load_done("Phone X") == Done(first, True, first)
+
+    store.save_run(monitoring_run(second))  # not analysed yet, and the report stays known
+    assert store.load_done("Phone X") == Done(second, False, first)
+    store.start_run("Phone X", DAY2 + timedelta(days=1), search_calls=1, units=1)
+    assert store.load_done("Phone X") == Done(second, False, first)
+
+
+def test_marks_keep_the_other_run_numbers_and_survive_the_purge(store: Store) -> None:
+    store.save_run(monitoring_run(DAY1))
+    store.mark_analysed("Phone X", DAY1, DAY2)
+    store.purge(DAY1 + timedelta(days=40))
+    assert store.load_done("Phone X") == Done(DAY1, True)
+    assert store.load_history("Phone X")[0].status == "ok"
+
+
+def test_only_one_run_holds_the_lock_and_it_is_given_back(built_db: Engine) -> None:
+    other = connect(built_db.url.render_as_string(hide_password=False))
+    try:
+        with Store(built_db).run_lock() as mine:
+            with Store(other).run_lock() as second:
+                assert (mine, second) == (True, False)
+            with Store(other).run_lock() as again:
+                assert not again  # a refused one gives nothing back
+        with Store(other).run_lock() as later:
+            assert later
+    finally:
+        other.dispose()
+
+
+def test_the_lock_needs_a_database() -> None:
+    store = Store(connect("postgresql://u:secret@127.0.0.1:1/x"))
+    with pytest.raises(DatabaseError) as error, store.run_lock():
+        pass
+    assert "secret" not in str(error.value)

@@ -403,43 +403,50 @@ class Collector:
         return path
 
     def purge_old_runs(self, days: int = RETENTION_DAYS) -> tuple[int, int]:
-        """Delete run files started more than `days` ago, and from newer files the comments
-        and transcripts that came from the cache and were fetched that long ago (NFR-07).
-        Returns how many files, and how many of those parts."""
-        if not self._runs_dir.is_dir():
-            return 0, 0
-        cutoff = self._clock() - timedelta(days=days)
-        deleted = parts = 0
-        for path in self._runs_dir.glob("*/*.json*"):
-            try:
-                if path.suffix == ".tmp":
-                    raise ValueError("leftover from an interrupted write")
-                record = json.loads(path.read_text(encoding="utf-8"))
-                expired = datetime.fromisoformat(record["summary"]["started_at"]) < cutoff
-                removed = 0 if expired else self._remove_old_parts(record, cutoff)
-            except (OSError, ValueError, KeyError, TypeError):
-                expired = True  # unusable, and may still hold YouTube data
-            if expired:
-                path.unlink()
-                deleted += 1
-            elif removed:
-                _write_json(path, record)
-                parts += removed
-        return deleted, parts
+        return purge_old_runs(self._runs_dir, self._cache, self._clock(), days)
 
-    def _remove_old_parts(self, record: dict[str, Any], cutoff: datetime) -> int:
-        """Empty every part fetched before `cutoff` and mark it "purged". Returns how many."""
-        old = {key for key, time in fetch_times(record, self._cache).items() if time < cutoff}
-        empties: tuple[tuple[str, dict[str, Any]], ...] = (
-            ("comments", {"comments": []}), ("transcript", {"transcript": None}))
-        removed = 0
-        for video in record["videos"]:
-            video_id = str(video["details"]["video_id"])
-            for kind, empty in empties:
-                if (kind, video_id) in old and video[kind]["status"] != PURGED:
-                    video[kind] = {"video_id": video_id, "status": PURGED, **empty}
-                    removed += 1
-        return removed
+
+def purge_old_runs(
+    runs_dir: Path, cache: JsonCache, now: datetime, days: int = RETENTION_DAYS
+) -> tuple[int, int]:
+    """Delete run files started more than `days` ago, and from newer files the comments
+    and transcripts that came from the cache and were fetched that long ago (NFR-07).
+    Returns how many files, and how many of those parts."""
+    if not runs_dir.is_dir():
+        return 0, 0
+    cutoff = now - timedelta(days=days)
+    deleted = parts = 0
+    for path in runs_dir.glob("*/*.json*"):
+        try:
+            if path.suffix == ".tmp":
+                raise ValueError("leftover from an interrupted write")
+            record = json.loads(path.read_text(encoding="utf-8"))
+            expired = datetime.fromisoformat(record["summary"]["started_at"]) < cutoff
+            removed = 0 if expired else _remove_old_parts(record, cache, cutoff)
+        except (OSError, ValueError, KeyError, TypeError):
+            expired = True  # unusable, and may still hold YouTube data
+        if expired:
+            path.unlink()
+            deleted += 1
+        elif removed:
+            _write_json(path, record)
+            parts += removed
+    return deleted, parts
+
+
+def _remove_old_parts(record: dict[str, Any], cache: JsonCache, cutoff: datetime) -> int:
+    """Empty every part fetched before `cutoff` and mark it "purged". Returns how many."""
+    old = {key for key, time in fetch_times(record, cache).items() if time < cutoff}
+    empties: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("comments", {"comments": []}), ("transcript", {"transcript": None}))
+    removed = 0
+    for video in record["videos"]:
+        video_id = str(video["details"]["video_id"])
+        for kind, empty in empties:
+            if (kind, video_id) in old and video[kind]["status"] != PURGED:
+                video[kind] = {"video_id": video_id, "status": PURGED, **empty}
+                removed += 1
+    return removed
 
 
 def _write_json(path: Path, record: dict[str, Any]) -> None:

@@ -27,7 +27,11 @@ Every pull request adds one line under **[Unreleased]**.
   `launch-radar history "iPhone 17"` lists them. The YouTube limits now count per day (from
   midnight Pacific time) over all products, instead of per run (NFR-03).
 - The run calendar: which days of the 28 have a collection run or a report, with one catch-up
-  run after missed days (D11, FR-18). No command uses it yet; `launch-radar run` comes next.
+  run after missed days (D11, FR-18).
+- `launch-radar run` does everything that is due today for every watched product: 30-day
+  clean-up, collect, extract, comments, topics, totals and the weekly report. Unfinished work
+  goes on at the next start, two runs never overlap, and each run writes a log with step times
+  to `data/logs/`; `--dry-run` only says what is due (D11, FR-21, NFR-04, NFR-07, NFR-09).
 
 ### Changed
 - `launch-radar collect` of a watched product fetches only what is new: videos published since

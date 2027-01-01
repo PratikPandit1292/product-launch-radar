@@ -19,12 +19,21 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Connection, Engine, and_, delete, func, select, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import Connection, Engine, and_, cast, delete, func, select, update
+from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.exc import OperationalError
 
 from launch_radar.cache import RETENTION_DAYS
 from launch_radar.config import Settings
-from launch_radar.db import DatabaseError, connect, require_up_to_date, transaction
+from launch_radar.daily import Done
+from launch_radar.db import (
+    DatabaseError,
+    DatabaseUnavailableError,
+    connect,
+    require_up_to_date,
+    safe_url,
+    transaction,
+)
 from launch_radar.db.models import (
     AspectScore,
     Comment,
@@ -86,6 +95,8 @@ def _quality(comments_status: str, has_transcript: bool) -> str:
     parts = (comments_status == "ok") + has_transcript
     return ("metadata_only", "partial", "full")[parts]
 
+
+RUN_LOCK = 28_2027  # any fixed number: it names the lock of `launch-radar run`
 
 # Runs of a watched product inside its window; the collector marks them in the counts.
 _MONITORING = Run.stats["counts"]["monitoring_run"].as_integer() == 1
@@ -257,6 +268,53 @@ class Store:
             v.video_id: KnownVideo(v.comment_count or 0, v.comments_status == "error",
                                    v.transcript_status in ("blocked", "error"))
             for v in videos})
+
+    # --- what the scheduled runs have done (daily.py) ------------------------------
+
+    def load_done(self, product: str) -> Done:
+        """The newest good monitoring run, whether it was analysed, and the newest report."""
+        with self._begin() as db:
+            rows = db.execute(
+                select(Run.started_at, Run.stats["analysed_at"].as_string(),
+                       Run.stats["reported_at"].as_string())
+                .join(Product, Product.id == Run.product_id)
+                .where(Product.slug == slugify(product), Run.status == "ok", _MONITORING)
+                .order_by(Run.started_at.desc())).all()
+        if not rows:
+            return Done()
+        reports = [time for row in rows if (time := parse_time(row[2])) is not None]
+        return Done(rows[0][0], rows[0][1] is not None, max(reports, default=None))
+
+    def mark_analysed(self, product: str, run: datetime, at: datetime) -> None:
+        """Write on the run that every analysis step finished after it."""
+        self._mark(product, run, "analysed_at", at)
+
+    def mark_reported(self, product: str, run: datetime, at: datetime) -> None:
+        """Write on the run that a scheduled report was finished from it."""
+        self._mark(product, run, "reported_at", at)
+
+    def _mark(self, product: str, run: datetime, key: str, at: datetime) -> None:
+        with self._begin() as db:
+            db.execute(
+                update(Run)
+                .where(Run.product_id == self._ensure_product(db, product),
+                       Run.started_at == run)
+                .values(stats=Run.stats.op("||")(cast({key: _iso(at)}, JSONB))))
+
+    @contextmanager
+    def run_lock(self) -> Iterator[bool]:
+        """Hold the lock of the scheduled run; False if another one holds it. PostgreSQL
+        gives it back by itself when the program is killed, so it can never stay stuck."""
+        try:
+            connection = self._engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+        except OperationalError:
+            raise DatabaseUnavailableError(
+                f"cannot connect to {safe_url(self._engine.url)}") from None
+        try:
+            yield bool(connection.scalar(select(func.pg_try_advisory_lock(RUN_LOCK))))
+        finally:
+            connection.invalidate()  # really closes it, which gives the lock back
+            connection.close()
 
     # --- runs: videos, transcripts, comments ----------------------------------
 
