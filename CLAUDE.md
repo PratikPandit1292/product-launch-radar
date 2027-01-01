@@ -20,6 +20,7 @@ pytest --cov=launch_radar        # coverage (target: 70% on core logic, NFR-08)
 pre-commit run --all-files       # ruff --fix plus whitespace, EOF and YAML/TOML checks
 pytest -m smoke                  # real-network smoke tests, run by hand, never in CI
 launch-radar watch "iPhone 18" --launch 2027-09-18 -k camera   # FR-01: start a product's 28-day window (free); without a product, lists them
+launch-radar history "iPhone 17"             # collection runs, failed ones too (free)
 launch-radar collect "iPhone 17" -k camera   # real M1 run: writes data/runs/<product>/<time>.json
 launch-radar extract "iPhone 17" --limit 3   # real M2 run (free LLM calls): saves to the database
 launch-radar comments "iPhone 17" --limit 3  # real M3 run (free LLM calls): saves to the database
@@ -85,7 +86,7 @@ Constraints that apply across the codebase:
 - Runs are idempotent, enforced by the uniqueness rules in `docs/03-design/data-model.md`.
 - Running cost is zero: free tiers only, and the system backs off when rate-limited instead of paying (NFR-06).
 
-**Known gap (resolved):** `QuotaTracker` now keeps the two NFR-03 counters: `search.list` calls (limit 80) and other units (limit 8,000). Search has its own bucket and costs no units. Until usage is persisted between runs, the limits apply per run, not per day, and there is no midnight Pacific reset yet.
+**Quota (NFR-03):** two counters, `search.list` calls (limit 80, its own bucket, no units) and other units (limit 8,000), per day from midnight Pacific (`quota.quota_day_start()`), over all products. `Store.start_run()` writes a run down with the most it may use and `save_run()`/`fail_run()` correct it, so a killed run never makes the count too low; `default_collector()` starts the tracker with the day's usage.
 
 ## Docs and process
 

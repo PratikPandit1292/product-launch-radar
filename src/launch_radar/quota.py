@@ -2,12 +2,17 @@
 
 YouTube meters search separately: `search.list` has its own bucket of daily calls and
 does not use up the shared unit allowance. We keep one counter for each.
+
+The limits are per day, and YouTube's day starts at midnight Pacific time. What earlier runs of
+the day used comes from the run history in the database (`Store.quota_used_since`).
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +28,14 @@ UNIT_COSTS: dict[str, int] = {
 SEARCH_CALL_LIMIT = 80
 UNIT_LIMIT = 8_000
 
+QUOTA_TIME_ZONE = ZoneInfo("America/Los_Angeles")
+
+
+def quota_day_start(now: datetime) -> datetime:
+    """When YouTube's counters were last reset: the latest midnight Pacific time."""
+    local = now.astimezone(QUOTA_TIME_ZONE)
+    return local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+
 
 class QuotaExceededError(RuntimeError):
     """Raised when a call or a planned run would go over a quota limit."""
@@ -30,21 +43,25 @@ class QuotaExceededError(RuntimeError):
 
 @dataclass
 class QuotaTracker:
-    """Counts search calls and units spent. Call charge() before every API request."""
+    """Counts search calls and units spent. Call charge() before every API request.
+
+    `*_used` is this run; `*_before` is what earlier runs of the same day used."""
 
     search_limit: int = SEARCH_CALL_LIMIT
     unit_limit: int = UNIT_LIMIT
     search_calls_used: int = 0
     units_used: int = 0
     calls: dict[str, int] = field(default_factory=dict)
+    search_calls_before: int = 0
+    units_before: int = 0
 
     @property
     def search_calls_remaining(self) -> int:
-        return self.search_limit - self.search_calls_used
+        return max(0, self.search_limit - self.search_calls_before - self.search_calls_used)
 
     @property
     def units_remaining(self) -> int:
-        return self.unit_limit - self.units_used
+        return max(0, self.unit_limit - self.units_before - self.units_used)
 
     def charge(self, method: str) -> None:
         """Record one call to `method`, or raise without recording if it would overspend."""
@@ -69,19 +86,22 @@ class QuotaTracker:
         if search_calls > self.search_calls_remaining:
             raise QuotaExceededError(
                 f"Need {search_calls} search calls but only "
-                f"{self.search_calls_remaining} of {self.search_limit} remain"
+                f"{self.search_calls_remaining} of {self.search_limit} remain today"
             )
         if units > self.units_remaining:
             raise QuotaExceededError(
-                f"Need {units} units but only {self.units_remaining} of {self.unit_limit} remain"
+                f"Need {units} units but only {self.units_remaining} of {self.unit_limit} "
+                "remain today"
             )
 
     def log_summary(self) -> None:
-        """Log both counters, for the end of a run."""
+        """Log both counters, for the end of a run: this run, and the day so far."""
         logger.info(
-            "Quota used: search calls %d/%d, units %d/%d",
+            "Quota used: %d search calls, %d units; today: search calls %d/%d, units %d/%d",
             self.search_calls_used,
-            self.search_limit,
             self.units_used,
+            self.search_calls_before + self.search_calls_used,
+            self.search_limit,
+            self.units_before + self.units_used,
             self.unit_limit,
         )

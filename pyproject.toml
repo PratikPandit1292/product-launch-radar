@@ -10,6 +10,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "scikit-learn>=1.5",  # TF-IDF for near-duplicate comments (FR-10)
     "sqlalchemy>=2.0",
+    "tzdata; sys_platform == 'win32'",  # Windows has no time zone list (quota day, NFR-03)
     # Pinned exactly (ADR-0001): it reads YouTube's web pages and can break on upgrade.
     "youtube-transcript-api==1.2.6",
 ]

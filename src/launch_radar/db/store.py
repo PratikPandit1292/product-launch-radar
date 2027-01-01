@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -86,6 +87,20 @@ def _quality(comments_status: str, has_transcript: bool) -> str:
     return ("metadata_only", "partial", "full")[parts]
 
 
+@dataclass(frozen=True)
+class RunInfo:
+    """One line of the run history. A `running` run that is long over was killed."""
+
+    started_at: datetime
+    finished_at: datetime | None
+    status: str
+    search_calls: int
+    units: int
+    videos: int
+    comments: int
+    error: str
+
+
 class Store:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
@@ -153,6 +168,56 @@ class Store:
             for row in rows
         ]
 
+    # --- the run history --------------------------------------------------------
+
+    def start_run(
+        self, product: str, started_at: datetime, *, search_calls: int, units: int
+    ) -> None:
+        """Write a run down before it starts, with the most quota it may use."""
+        with self._begin() as db:
+            db.execute(insert(Run).values(
+                product_id=self._ensure_product(db, product), started_at=started_at,
+                status="running", search_calls_used=search_calls, units_used=units, stats={}))
+
+    def fail_run(
+        self, product: str, started_at: datetime, finished_at: datetime, reason: str, *,
+        search_calls: int, units: int,
+    ) -> None:
+        """Close a started run that failed, with the quota it really used."""
+        with self._begin() as db:
+            db.execute(
+                update(Run)
+                .where(Run.product_id == self._ensure_product(db, product),
+                       Run.started_at == started_at)
+                .values(status="failed", finished_at=finished_at, search_calls_used=search_calls,
+                        units_used=units, stats={"error": reason}))
+
+    def quota_used_since(self, since: datetime) -> tuple[int, int]:
+        """Search calls and units of every run, of any product, that was busy after `since`."""
+        with self._begin() as db:
+            row = db.execute(
+                select(func.coalesce(func.sum(Run.search_calls_used), 0),
+                       func.coalesce(func.sum(Run.units_used), 0))
+                .where(func.coalesce(Run.finished_at, Run.started_at) >= since)
+            ).one()
+        return int(row[0]), int(row[1])
+
+    def load_history(self, product: str, limit: int = 20) -> list[RunInfo]:
+        """The product's runs, newest first."""
+        with self._begin() as db:
+            rows = db.execute(
+                select(Run.__table__).join(Product, Product.id == Run.product_id)
+                .where(Product.slug == slugify(product))
+                .order_by(Run.started_at.desc()).limit(limit)
+            ).all()
+        return [
+            RunInfo(row.started_at, row.finished_at, row.status, row.search_calls_used,
+                    row.units_used, int(row.stats.get("counts", {}).get("videos", 0)),
+                    int(row.stats.get("counts", {}).get("comments", 0)),
+                    str(row.stats.get("error", "")))
+            for row in rows
+        ]
+
     # --- runs: videos, transcripts, comments ----------------------------------
 
     def save_run(self, record: Record, fetched: FetchTimes | None = None) -> None:
@@ -181,8 +246,9 @@ class Store:
                 .values(product_id=product_id, started_at=started_at, **run)
                 .on_conflict_do_update(index_elements=[Run.product_id, Run.started_at], set_=run)
             )
-            newest = select(Run.started_at).where(Run.product_id == product_id).order_by(
-                Run.started_at.desc()).limit(1)
+            newest = select(Run.started_at).where(
+                Run.product_id == product_id, Run.status == "ok"
+            ).order_by(Run.started_at.desc()).limit(1)
             if db.scalar(newest) == started_at:
                 # A watched product keeps the keywords it was given by `watch`.
                 db.execute(update(Product).where(
