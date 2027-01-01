@@ -13,16 +13,15 @@ from pathlib import Path
 from typing import Protocol
 
 from launch_radar import compare, evaluate, videoscore
-from launch_radar.cache import RETENTION_DAYS, JsonCache
+from launch_radar.cache import DAILY_DAYS, RETENTION_DAYS, JsonCache
 from launch_radar.collector import purge_old_runs
+from launch_radar.db.backup import purge_old_backups
 from launch_radar.extract import purge_old_extractions
 from launch_radar.goldset import sheets_expired
 from launch_radar.report import purge_old_reports
 
 logger = logging.getLogger(__name__)
 
-# The next clean-up is a day away, so what turns 30 days old before then must go now.
-DAILY_DAYS = RETENTION_DAYS - 1
 HAND_MADE = ("labelling", "fresh", "recheck")
 
 
@@ -45,6 +44,7 @@ def clean_up(store: Purging, data_dir: Path, now: datetime, days: int = DAILY_DA
         ("extractions", lambda: purge_old_extractions(data_dir / "extractions", now, days)),
         ("refreshed texts", lambda: evaluate.purge_old_refreshes(
             eval_dir / "refresh", now, days)),
+        ("backups", lambda: purge_old_backups(data_dir / "backups", now)),
         ("logs", lambda: purge_old_reports(data_dir / "logs", now, days)),
     ]
     for prefix in (compare.FOLDER_PREFIX, evaluate.FOLDER_PREFIX, videoscore.FOLDER_PREFIX):

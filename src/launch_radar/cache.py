@@ -32,6 +32,9 @@ logger = logging.getLogger(__name__)
 SCHEMA_VERSION = 1
 DEFAULT_CACHE_DIR = Path("data/cache")
 RETENTION_DAYS = 30  # NFR-07: stored YouTube data is deleted within 30 days of fetching
+# For the daily clean-up: the next one is a day away, so what turns 30 days old before then
+# must go now.
+DAILY_DAYS = RETENTION_DAYS - 1
 
 # Real answers are kept. "blocked" and "error" are temporary, so the next run retries them.
 CACHEABLE_COMMENT_STATUSES: frozenset[CommentsStatus] = frozenset({"ok", "disabled", "not_found"})

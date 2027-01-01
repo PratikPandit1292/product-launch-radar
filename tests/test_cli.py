@@ -31,6 +31,7 @@ from launch_radar.collector import RunResult, RunSummary
 from launch_radar.comments import CommentSummary, RunComments
 from launch_radar.config import Settings
 from launch_radar.db import DatabaseError, connect
+from launch_radar.db.backup import BackupError
 from launch_radar.db.store import OpenStore, Store, open_store
 from launch_radar.extract import ExtractSummary, RunVideos
 from launch_radar.llm import AllProvidersDownError
@@ -1170,6 +1171,7 @@ class RunCli:
         self.data = data
         self.calls: list[str] = []
         self.error: BaseException | None = None
+        self.backup_error = ""
         self.settings = Settings(
             youtube_api_key=SECRET, gemini_api_key=SECRET, database_url=self.url)
 
@@ -1190,9 +1192,18 @@ class RunCli:
             make_topic_merger=lambda s, store: note("topics", FakeTopicMerger()),
             count_totals=lambda p, store: note("totals", a_totals()),
             make_report_builder=lambda s, p, store: note("report", FakeReportBuilder(p)),
-            open_store=open_store, today=lambda: day, clock=lambda: now, data_dir=self.data)
+            open_store=open_store, today=lambda: day, clock=lambda: now, data_dir=self.data,
+            dump=self.dump)
         assert SECRET not in out.getvalue() + self.log()
         return code, out.getvalue()
+
+    def dump(self, url: str, path: Path) -> None:
+        if self.backup_error:
+            raise BackupError(self.backup_error)
+        path.write_text("a backup")
+
+    def backups(self) -> int:
+        return len(list(self.data.glob("backups/*.dump")))
 
     def log(self) -> str:
         return "".join(
@@ -1223,6 +1234,29 @@ def test_run_does_everything_once_and_writes_a_log(run_due_cli: RunCli) -> None:
     assert code == EXIT_OK
     assert "Nothing is due today" in output
     assert run_due_cli.calls == ALL_STEPS
+
+
+def test_run_makes_one_backup_a_day_after_its_work(run_due_cli: RunCli) -> None:
+    _, output = run_due_cli(DAY_7)
+    assert output.index("--- report: done") < output.index("Backup      : ")
+    assert "already made today" in run_due_cli(DAY_7)[1]
+    assert run_due_cli.backups() == 1
+
+
+def test_a_failed_backup_does_not_undo_the_run(run_due_cli: RunCli) -> None:
+    run_due_cli.backup_error = "disk full"
+    code, output = run_due_cli(DAY_7)
+    assert code == EXIT_OK
+    assert "Error: no backup was made, tried again at the next start: disk full" in output
+    run_due_cli.backup_error = ""
+    run_due_cli(DAY_7)
+    assert run_due_cli.backups() == 1
+
+
+def test_a_failed_run_still_makes_a_backup(run_due_cli: RunCli) -> None:
+    run_due_cli.error = QuotaExceededError("used up")
+    assert run_due_cli(DAY_7)[0] == EXIT_FAILED
+    assert run_due_cli.backups() == 1
 
 
 def test_dry_run_changes_nothing(run_due_cli: RunCli) -> None:
@@ -1274,6 +1308,7 @@ def test_ctrl_c_ends_the_run_and_not_just_the_step(
     assert code == EXIT_FAILED
     assert "The next run goes on from here" in output
     assert run_due_cli.calls == ["collect"]
+    assert run_due_cli.backups() == 0
     assert signal.getsignal(signal.SIGINT) is before
 
 

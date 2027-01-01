@@ -35,6 +35,9 @@ Every pull request adds one line under **[Unreleased]**.
 - `launch-radar schedule on`, `off` and `status`: a Windows task starts `launch-radar run` every
   evening at 19:00, with second tries at 21:00 and 23:00 and a catch-up start after the laptop
   was off. It needs no admin rights or password (D3).
+- `launch-radar db backup` saves the whole database in `data/backups/`; `launch-radar run` does
+  it once a day. The newest 7 are kept, and each one is deleted when the oldest YouTube data
+  inside it is due (NFR-07). `db status` shows the last one.
 
 ### Changed
 - `launch-radar collect` of a watched product fetches only what is new: videos published since

@@ -772,6 +772,16 @@ class Store:
             for row in rows
         ]
 
+    def oldest_youtube_data(self) -> datetime | None:
+        """When the oldest data that `purge()` would delete was fetched or written."""
+        columns = (Comment.fetched_at, Transcript.fetched_at, Video.fetched_at,
+                   Extraction.created_at, TopicCard.created_at)
+        with self._begin() as db:
+            times = [db.scalar(select(func.min(column))) for column in columns]
+            times.append(db.scalar(select(func.min(Run.started_at)).where(
+                Run.stats.has_key("video_ids"))))
+        return min((time for time in times if time is not None), default=None)
+
     # --- the 30-day deletion (NFR-07) -------------------------------------------
 
     def purge(self, now: datetime, days: int = RETENTION_DAYS) -> dict[str, int]:

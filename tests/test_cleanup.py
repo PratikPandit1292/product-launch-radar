@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from launch_radar import cleanup
-from launch_radar.cleanup import DAILY_DAYS, clean_up
+from launch_radar.cache import DAILY_DAYS
+from launch_radar.cleanup import clean_up
 
 NOW = datetime(2027, 3, 1, 13, 30, tzinfo=UTC)
 OLD = NOW - timedelta(days=DAILY_DAYS, minutes=1)
@@ -38,6 +39,8 @@ def fill(data: Path, at: datetime) -> list[Path]:
         f"eval/videoscore-{name}/x.json": {},
         f"reports/phone-x/{name}.md": {},
         f"logs/{name}.log": {},
+        f"backups/2027-01-31T00-00-00Z_delete-{at + timedelta(days=DAILY_DAYS):%Y-%m-%dT%H-%MZ}"
+        ".dump": {},
     }
     for path, content in files.items():
         (data / path).parent.mkdir(parents=True, exist_ok=True)
