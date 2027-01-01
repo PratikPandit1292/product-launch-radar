@@ -2,10 +2,11 @@
 
     launch-radar db upgrade    # build the tables, or bring them up to date
     launch-radar db status     # which database, which version, how many rows
+    launch-radar db import     # copy the JSON files from before M4 (db/importer.py)
 
 The address comes from `DATABASE_URL` in `.env`. It holds a password, so every address that is
 printed goes through `safe_url()`, and errors never repeat the driver's own message.
-Until M4 step 2 no other command uses the database.
+The other commands move to the database one by one in M4 step 2 (`db/store.py`).
 """
 
 from __future__ import annotations
@@ -31,6 +32,10 @@ MIGRATIONS = Path(__file__).parent / "migrations"
 
 class DatabaseError(Exception):
     """A plain, one-line message that never holds the password."""
+
+
+class DatabaseUnavailableError(DatabaseError):
+    """The database cannot be reached, so trying the next item is pointless."""
 
 
 def parse_url(url: str) -> URL:
@@ -64,13 +69,13 @@ def connect(url: str) -> Engine:
 
 
 @contextmanager
-def _transaction(engine: Engine) -> Iterator[Connection]:
+def transaction(engine: Engine) -> Iterator[Connection]:
     """One transaction, with database errors turned into a plain `DatabaseError`."""
     try:
         with engine.begin() as connection:
             yield connection
     except OperationalError:
-        raise DatabaseError(
+        raise DatabaseUnavailableError(
             f"cannot connect to {safe_url(engine.url)}. Is PostgreSQL running, and are the "
             "user, password and database name in DATABASE_URL right?"
         ) from None
@@ -117,12 +122,20 @@ def _read_status(engine: Engine, connection: Connection) -> DatabaseStatus:
 
 
 def status(engine: Engine) -> DatabaseStatus:
-    with _transaction(engine) as connection:
+    with transaction(engine) as connection:
         return _read_status(engine, connection)
+
+
+def require_up_to_date(engine: Engine) -> None:
+    """Stop with a plain message unless the tables are the ones this code expects."""
+    with transaction(engine) as connection:
+        version = MigrationContext.configure(connection).get_current_revision()
+    if version != _latest():
+        raise DatabaseError("the database tables are not up to date. Run: launch-radar db upgrade")
 
 
 def upgrade(engine: Engine) -> DatabaseStatus:
     """Apply every migration that is missing, all or nothing. Safe to run again."""
-    with _transaction(engine) as connection:
+    with transaction(engine) as connection:
         command.upgrade(alembic_config(connection), "head")
         return _read_status(engine, connection)

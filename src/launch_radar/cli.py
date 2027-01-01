@@ -8,6 +8,7 @@
     launch-radar report "iPhone 17"
     launch-radar db upgrade
     launch-radar db status
+    launch-radar db import
 
 Exit codes (the scheduler at M4 relies on them):
     0  the run finished (collect: the run file was written; extract and comments: every
@@ -44,7 +45,16 @@ from launch_radar.comments import (
     load_run_comments,
 )
 from launch_radar.config import Settings
-from launch_radar.db import DatabaseError, DatabaseStatus, connect, status, upgrade
+from launch_radar.db import (
+    DatabaseError,
+    DatabaseStatus,
+    connect,
+    require_up_to_date,
+    status,
+    upgrade,
+)
+from launch_radar.db.importer import DEFAULT_DATA_DIR, Importer, ImportResult
+from launch_radar.db.store import Store
 from launch_radar.extract import (
     MAIN,
     ExtractSummary,
@@ -201,8 +211,13 @@ def build_parser() -> argparse.ArgumentParser:
     db = commands.add_parser("db", help="set up or check the PostgreSQL database")
     db.add_argument(
         "action",
-        choices=("upgrade", "status"),
-        help="upgrade: build the tables or bring them up to date; status: show version and rows",
+        choices=("upgrade", "status", "import"),
+        help="upgrade: build the tables or bring them up to date; status: show version and "
+        "rows; import: copy the saved JSON files into the database (safe to repeat)",
+    )
+    db.add_argument(
+        "--data", type=Path, default=DEFAULT_DATA_DIR, metavar="PATH",
+        help="import: the folder with the JSON files (default: data)",
     )
     return parser
 
@@ -296,7 +311,7 @@ def main(
     settings = load_settings()
     setup_logging(settings.log_level)
     if args.command == "db":
-        return run_db(args.action, settings, out, err)
+        return run_db(args.action, settings, out, err, args.data)
     product = " ".join(args.product.split())
     if not product:
         print("Error: product name cannot be empty", file=err)
@@ -696,7 +711,25 @@ def print_db_status(s: DatabaseStatus, out: TextIO) -> None:
         print(f"  {table:<14} {count:>7} rows", file=out)
 
 
-def run_db(action: str, settings: Settings, out: TextIO, err: TextIO) -> int:
+def print_import_result(r: ImportResult, out: TextIO) -> None:
+    c = r.counts
+    print(
+        f"Imported    : {c.get('runs', 0)} runs, {c.get('video_extractions', 0)} video "
+        f"analyses, {c.get('comment_labels', 0)} comment labels, {c.get('topic_maps', 0)} topic "
+        f"maps, {c.get('report_cards', 0)} report cards",
+        file=out,
+    )
+    removed = ", ".join(f"{n} {table}" for table, n in r.purged.items() if n)
+    print(f"Over 30 days: {removed or 'nothing'} deleted", file=out)
+    for path in r.kept:
+        print(f"Kept        : the database has something newer than {path}", file=out)
+    for line in r.skipped:
+        print(f"Skipped     : {line}", file=out)
+
+
+def run_db(
+    action: str, settings: Settings, out: TextIO, err: TextIO, data_dir: Path = DEFAULT_DATA_DIR
+) -> int:
     if not settings.database_url:
         print("Error: DATABASE_URL is not set. Add it to .env (see .env.example)", file=err)
         return EXIT_USAGE
@@ -706,6 +739,12 @@ def run_db(action: str, settings: Settings, out: TextIO, err: TextIO) -> int:
         print(f"Error: {exc}", file=err)
         return EXIT_USAGE
     try:
+        if action == "import":
+            if not data_dir.is_dir():
+                print(f"Error: no such folder: {data_dir}", file=err)
+                return EXIT_USAGE
+            require_up_to_date(engine)
+            print_import_result(Importer(Store(engine), data_dir).run(), out)
         result = upgrade(engine) if action == "upgrade" else status(engine)
     except DatabaseError as exc:
         print(f"Error: {exc}", file=err)

@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable
@@ -20,6 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from launch_radar.cache import RETENTION_DAYS, JsonCache
+from launch_radar.naming import slugify as slugify  # re-exported for the other steps
 from launch_radar.search import MAX_VIDEOS, build_queries, collect_videos
 from launch_radar.transcripts import TranscriptProvider, TranscriptResult
 from launch_radar.youtube import MAX_RESULTS_PER_PAGE, CommentsResult, VideoDetails, YouTubeClient
@@ -73,12 +73,6 @@ def grade(comments: CommentsResult, transcript: TranscriptResult) -> DataQuality
     if have_comments or have_transcript:
         return "partial"
     return "metadata_only"
-
-
-def slugify(text: str) -> str:
-    """Turn a product name into a folder name: "iPhone 17 Pro" becomes "iphone-17-pro"."""
-    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-    return slug or "product"
 
 
 class Collector:
