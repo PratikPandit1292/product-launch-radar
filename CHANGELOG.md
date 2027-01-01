@@ -34,6 +34,10 @@ Every pull request adds one line under **[Unreleased]**.
   (NFR-07).
 - A video whose every piece failed came back from the database with the verdict "None" as text.
 
+### Security
+- CI scans the full git history and every PR for secrets with gitleaks (pinned version and
+  checksum), with extra rules for Google keys, Groq keys and database passwords (NFR-05).
+
 ## [0.3.0] - 2026-12-30: M3, aggregation and evaluation
 
 Summary and numbers: `docs/05-project/m3-summary.md`.
