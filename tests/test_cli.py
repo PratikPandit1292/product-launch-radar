@@ -5,6 +5,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ from launch_radar.quota import QuotaExceededError
 from launch_radar.report import NoTopicsError, ReportResult
 from launch_radar.topics import NoTopicNamesError, TopicMap, TopicResult
 from launch_radar.totals import NothingToCountError, Totals
+from launch_radar.window import WatchedProduct
 
 SECRET = "AIzaSECRET-TEST-KEY-0000000000000000000"
 
@@ -71,8 +73,13 @@ class FakeCollector:
 
 @contextmanager
 def fake_database(settings: Settings) -> Iterator[Store]:
-    """A store that is never used: the fakes do not touch the database."""
-    yield Store(connect("postgresql://u@127.0.0.1:1/unused"))
+    """A store with no products; nothing else may be asked of it."""
+
+    class Empty(Store):
+        def load_product(self, product: str) -> WatchedProduct | None:
+            return None
+
+    yield Empty(connect("postgresql://u@127.0.0.1:1/unused"))
 
 
 def run_cli(
@@ -235,6 +242,99 @@ def test_collect_says_how_to_save_a_run_the_database_missed() -> None:
 def test_open_store_gives_a_working_store(built_db: Engine) -> None:
     with open_store(Settings(database_url=dbtools.test_database_url())) as store:
         assert store.load_run("Phone X") is None
+
+
+# --- watch, and collecting only inside the 28 days (FR-01, FR-21) --------------------
+
+
+class WatchCli:
+    """`watch` and `collect` on the test database, on a chosen day."""
+
+    def __init__(self, engine: Engine) -> None:
+        self.store = Store(engine)
+        self.collector = FakeCollector()
+
+    def __call__(self, day: str, *argv: str) -> tuple[int, str, str]:
+        @contextmanager
+        def opened(settings: Settings) -> Iterator[Store]:
+            yield self.store
+
+        out, err = io.StringIO(), io.StringIO()
+        code = main(list(argv), load_settings=lambda: Settings(youtube_api_key=SECRET),
+                    make_collector=lambda s, store: self.collector, open_store=opened,
+                    today=lambda: date.fromisoformat(day), out=out, err=err)
+        return code, out.getvalue(), err.getvalue()
+
+
+@pytest.fixture
+def watch_cli(built_db: Engine) -> WatchCli:
+    return WatchCli(built_db)
+
+
+def test_watch_saves_the_window_and_lists_the_products(watch_cli: WatchCli) -> None:
+    code, out, _ = watch_cli("2027-01-10", "watch")
+    assert code == EXIT_OK and "No products yet" in out
+    code, out, err = watch_cli("2027-01-17", "watch", " Phone  X ", "--launch", "2027-01-15",
+                               "-k", "camera", "-k", " ")
+    assert (code, err) == (EXIT_OK, "")
+    assert out.splitlines() == ["Watching    : Phone X",
+                                "Window      : 2027-01-15 to 2027-02-11, day 3 of 28",
+                                "Keywords    : camera"]
+    watch_cli("2027-01-17", "watch", "Phone Y", "--launch", "2027-03-01")
+    _, out, _ = watch_cli("2027-02-12", "watch")
+    assert out.splitlines() == ["Phone X: 2027-01-15 to 2027-02-11, finished",
+                                "Phone Y: 2027-03-01 to 2027-03-28, not started yet"]
+
+
+def test_a_new_launch_date_keeps_the_keywords(watch_cli: WatchCli) -> None:
+    watch_cli("2027-01-10", "watch", "Phone X", "--launch", "2027-01-15", "-k", "camera")
+    _, out, _ = watch_cli("2027-01-10", "watch", "phone x", "--launch", "2027-01-20")
+    assert "Watching    : Phone X" in out and "2027-01-20 to 2027-02-16" in out
+    assert "Keywords    : camera" in out
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["watch", "Phone X"], "a launch date is needed"),
+        (["watch", "Phone X", "--launch", "2026-12-01"], "already ended on 2026-12-28"),
+        (["watch", "--launch", "2027-01-15"], "say which product"),
+        (["watch", " ", "--launch", "2027-01-15"], "product name cannot be empty"),
+    ],
+)
+def test_watch_usage_errors(argv: list[str], message: str) -> None:
+    err = io.StringIO()
+    code = main(argv, load_settings=Settings, open_store=fake_database, out=io.StringIO(),
+                err=err, today=lambda: date(2027, 1, 10))
+    assert code == EXIT_USAGE and message in err.getvalue()
+
+
+def test_watch_needs_a_real_date(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        build_parser().parse_args(["watch", "Phone X", "--launch", "15/01/2027"])
+    assert stopped.value.code == EXIT_USAGE
+    assert "'15/01/2027' is not a date like 2027-01-15" in capsys.readouterr().err
+
+
+def test_collect_runs_only_inside_the_window(watch_cli: WatchCli) -> None:
+    watch_cli("2027-01-10", "watch", "Phone X", "--launch", "2027-01-15", "-k", "camera")
+
+    code, out, _ = watch_cli("2027-01-14", "collect", "Phone X")
+    assert code == EXIT_OK and "starts on its launch date, 2027-01-15" in out
+    assert watch_cli.collector.calls == []
+
+    for day in ("2027-01-15", "2027-02-11"):  # the first and the last day
+        assert watch_cli(day, "collect", "Phone X")[0] == EXIT_OK
+    watch_cli("2027-02-11", "collect", "Phone X", "-k", "price")
+    assert watch_cli.collector.calls == [
+        ("Phone X", ["camera"]), ("Phone X", ["camera"]), ("Phone X", ["price"])]
+
+    for _ in range(2):  # the second time it is already completed
+        code, out, _ = watch_cli("2027-02-12", "collect", "Phone X")
+        assert code == EXIT_OK and "the 28 days of Phone X ended on 2027-02-11" in out
+    assert len(watch_cli.collector.calls) == 3
+    saved = watch_cli.store.load_product("Phone X")
+    assert saved is not None and saved.completed
 
 
 # --- python -m launch_radar ------------------------------------------------

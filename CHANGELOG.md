@@ -19,6 +19,10 @@ Every pull request adds one line under **[Unreleased]**.
   the 30-day deletion stays right; migration 0002 (M4 step 2, part 1).
 - `launch-radar topics "iPhone 17" --move NAME TOPIC` corrects the topic mapping without an LLM
   call, now that it is no longer a file to edit (ADR-0006).
+- `launch-radar watch "iPhone 18" --launch 2027-09-18 -k camera` starts a product's 28-day window on
+  its launch date and remembers its keywords; `launch-radar watch` lists the products. Outside
+  the window `collect` does nothing, and after it the product is marked completed (FR-01, FR-21,
+  ADR-0005).
 
 ### Changed
 - `launch-radar collect` also saves each run to the database, so it now needs `DATABASE_URL`.

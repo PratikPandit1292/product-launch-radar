@@ -1,5 +1,7 @@
 """Command line.
 
+    launch-radar watch "iPhone 18" --launch 2027-09-18 -k camera
+    launch-radar watch
     launch-radar collect "iPhone 17" -k camera -k battery
     launch-radar extract "iPhone 17" --limit 3
     launch-radar comments "iPhone 17" --limit 3
@@ -11,7 +13,8 @@
     launch-radar db import
 
 Exit codes (the scheduler at M4 relies on them):
-    0  the run finished (collect: the run file was written; extract and comments: every
+    0  the run finished (collect: the run file was written, or the product is outside its
+       28 days, so there was nothing to do; watch: saved or listed; extract and comments: every
        chosen video was handled, even if some pieces or batches failed: they are listed;
        topics: the mapping was saved, or was already up to date; totals: the counts were saved;
        report: the report was saved, even if some topic cards failed: they are listed)
@@ -20,7 +23,8 @@ Exit codes (the scheduler at M4 relies on them):
        (topics) no LLM answer could be used, or --move named something that does not exist,
        (report) every LLM provider ran out before the last card (the report is saved), or
        the database cannot be reached, is not up to date or refused the change
-    2  the command was used wrongly: no API key, an empty product name, (extract,
+    2  the command was used wrongly: no API key, an empty product name, (watch) no launch
+       date or one whose 28 days are already over, (extract,
        comments) no run for the product yet, (topics, totals, report) nothing labelled
        yet, (report) no topics yet, or no usable DATABASE_URL
 Error messages are one line and never contain the API key.
@@ -31,7 +35,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Protocol, TextIO, TypeVar
 
@@ -88,6 +92,7 @@ from launch_radar.totals import (
     split,
 )
 from launch_radar.transcripts import YouTubeTranscriptProvider
+from launch_radar.window import WINDOW_DAYS, WatchedProduct, Window
 from launch_radar.youtube import YouTubeClient, error_reason
 
 EXIT_OK = 0
@@ -150,6 +155,17 @@ def build_parser() -> argparse.ArgumentParser:
         prog="launch-radar", description="Track how a product launch is received on YouTube."
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    watch = commands.add_parser(
+        "watch", help=f"start monitoring a product for {WINDOW_DAYS} days, or list the products"
+    )
+    watch.add_argument("product", nargs="?", help="product name; leave it out to list them all")
+    watch.add_argument(
+        "--launch", type=_date, metavar="YYYY-MM-DD", help="launch date: day 1 of the window"
+    )
+    watch.add_argument(
+        "-k", "--keyword", dest="keywords", metavar="KEYWORD", action="append", default=[],
+        help="extra search keyword for every run (repeatable); without it, saved ones stay",
+    )
     collect = commands.add_parser(
         "collect", help="collect videos, comments and transcripts for one product"
     )
@@ -161,7 +177,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="KEYWORD",
         action="append",
         default=[],
-        help="extra search keyword (repeatable), e.g. -k camera -k battery",
+        help="extra search keyword (repeatable), e.g. -k camera -k battery; without it, a "
+        "watched product uses its saved keywords",
     )
     extract = commands.add_parser(
         "extract", help="find aspects, sentiment and claims in one product's transcripts (LLM)"
@@ -240,6 +257,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="import: the folder with the JSON files (default: data)",
     )
     return parser
+
+
+def _date(value: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is not a date like 2027-01-15") from None
 
 
 def _positive_int(value: str) -> int:
@@ -325,6 +350,7 @@ def main(
         [Settings, Callable[[str], None], Store], ReportBuilding
     ] = default_report_builder,
     open_store: OpenStore = open_store,
+    today: Callable[[], date] = date.today,
 ) -> int:
     out = out or sys.stdout
     err = err or sys.stderr
@@ -334,10 +360,14 @@ def main(
     setup_logging(settings.log_level)
     if args.command == "db":
         return run_db(args.action, settings, out, err, args.data)
+    if args.command == "watch" and args.product is None:
+        return list_products(args, settings, open_store, today(), out, err)
     product = " ".join(args.product.split())
     if not product:
         print("Error: product name cannot be empty", file=err)
         return EXIT_USAGE
+    if args.command == "watch":
+        return run_watch(args, product, settings, open_store, today(), out, err)
     if args.command == "extract":
         return run_extract(args, product, settings, make_runner, open_store, runs_dir, out, err)
     if args.command == "comments":
@@ -350,7 +380,81 @@ def main(
         return run_totals(product, settings, count_totals, open_store, out, err)
     if args.command == "report":
         return run_report(product, settings, make_report_builder, open_store, out, err)
-    return run_collect(args, product, settings, make_collector, open_store, out, err)
+    return run_collect(args, product, settings, make_collector, open_store, today(), out, err)
+
+
+def _window_text(product: WatchedProduct, today: date) -> str:
+    window = product.window
+    if window is None:
+        return "no launch date, so no end"
+    dates = f"{window.start} to {window.end}"
+    phase = window.phase(today)
+    if phase == "open":
+        return f"{dates}, day {window.day(today)} of {WINDOW_DAYS}"
+    return f"{dates}, {'not started yet' if phase == 'upcoming' else 'finished'}"
+
+
+def list_products(
+    args: argparse.Namespace, settings: Settings, open_store: OpenStore, today: date,
+    out: TextIO, err: TextIO,
+) -> int:
+    if args.launch or args.keywords:
+        print("Error: say which product, e.g. launch-radar watch \"iPhone 18\" --launch ...",
+              file=err)
+        return EXIT_USAGE
+
+    def work(store: Store) -> int:
+        products = store.load_products()
+        for product in products:
+            print(f"{product.name}: {_window_text(product, today)}", file=out)
+        if not products:
+            print('No products yet. Add one: launch-radar watch "iPhone 18" --launch YYYY-MM-DD',
+                  file=out)
+        return EXIT_OK
+
+    return _with_store(settings, open_store, err, work)
+
+
+def run_watch(
+    args: argparse.Namespace, product: str, settings: Settings, open_store: OpenStore,
+    today: date, out: TextIO, err: TextIO,
+) -> int:
+    if args.launch is None:
+        print("Error: a launch date is needed: --launch YYYY-MM-DD", file=err)
+        return EXIT_USAGE
+    window = Window.from_launch(args.launch)
+    if window.phase(today) == "over":
+        print(
+            f"Error: its {WINDOW_DAYS} days already ended on {window.end}, so there is nothing "
+            f'to monitor. For a one-time look: launch-radar collect "{product}"',
+            file=err,
+        )
+        return EXIT_USAGE
+    keywords = [word for word in (" ".join(k.split()) for k in args.keywords) if word]
+
+    def work(store: Store) -> int:
+        saved = store.watch_product(product, window, keywords)
+        print(f"Watching    : {saved.name}", file=out)
+        print(f"Window      : {_window_text(saved, today)}", file=out)
+        print(f"Keywords    : {', '.join(saved.keywords) or 'none'}", file=out)
+        return EXIT_OK
+
+    return _with_store(settings, open_store, err, work)
+
+
+def _outside_window(watched: WatchedProduct | None, store: Store, today: date) -> str:
+    """Why this product is not collected today, or "" if it is. A product whose window is
+    over is marked completed (FR-21)."""
+    if watched is None or watched.window is None:
+        return ""
+    phase = watched.window.phase(today)
+    if phase == "upcoming":
+        return f"monitoring of {watched.name} starts on its launch date, {watched.window.start}"
+    if phase == "over":
+        if not watched.completed:
+            store.complete_product(watched.name)
+        return f"the {WINDOW_DAYS} days of {watched.name} ended on {watched.window.end}"
+    return ""
 
 
 def run_collect(
@@ -359,6 +463,7 @@ def run_collect(
     settings: Settings,
     make_collector: Callable[[Settings, Store], RunsCollection],
     open_store: OpenStore,
+    today: date,
     out: TextIO,
     err: TextIO,
 ) -> int:
@@ -369,8 +474,14 @@ def run_collect(
     collecting = False
     try:
         with open_store(settings) as store:
+            watched = store.load_product(product)
+            reason = _outside_window(watched, store, today)
+            if reason:
+                print(f"Nothing to collect: {reason}.", file=out)
+                return EXIT_OK
+            saved = watched.keywords if watched is not None and watched.window else ()
             collecting = True
-            run = make_collector(settings, store).collect(product, args.keywords)
+            run = make_collector(settings, store).collect(product, args.keywords or list(saved))
     except NoDatabaseError as exc:
         print(f"Error: {exc}", file=err)
         return EXIT_USAGE

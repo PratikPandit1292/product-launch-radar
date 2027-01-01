@@ -37,6 +37,7 @@ from launch_radar.db.models import (
 )
 from launch_radar.naming import slugify
 from launch_radar.preprocess import clean_text, detect_language, sponsor_hint
+from launch_radar.window import WatchedProduct, Window
 
 Record = dict[str, Any]
 # When a video's "comments" or "transcript" was fetched, by (kind, video ID). Anything not
@@ -110,6 +111,48 @@ class Store:
         assert found is not None  # inserted just above
         return found
 
+    def watch_product(
+        self, product: str, window: Window, keywords: Sequence[str] = ()
+    ) -> WatchedProduct:
+        """Save the product's monitoring window (FR-01) and make it active. Without new
+        keywords, the saved ones stay."""
+        values: Record = {"launch_date": window.start, "window_start": window.start,
+                          "window_end": window.end, "status": "active"}
+        if keywords:
+            values["keywords"] = list(keywords)
+        with self._begin() as db:
+            product_id = self._ensure_product(db, product)
+            db.execute(update(Product).where(Product.id == product_id).values(**values))
+        saved = self.load_product(product)
+        assert saved is not None  # saved just above
+        return saved
+
+    def complete_product(self, product: str) -> None:
+        """Mark a product whose window is over (FR-21)."""
+        with self._begin() as db:
+            db.execute(update(Product).where(Product.slug == slugify(product)).values(
+                status="completed"))
+
+    def load_product(self, product: str) -> WatchedProduct | None:
+        slug = slugify(product)
+        return next((p for s, p in self._products() if s == slug), None)
+
+    def load_products(self) -> list[WatchedProduct]:
+        """Every product, in the order they were added."""
+        return [product for _, product in self._products()]
+
+    def _products(self) -> list[tuple[str, WatchedProduct]]:
+        with self._begin() as db:
+            rows = db.execute(select(Product.__table__).order_by(Product.id)).all()
+        return [
+            (row.slug, WatchedProduct(
+                row.name, tuple(str(k) for k in row.keywords),
+                Window(row.window_start, row.window_end)
+                if row.window_start is not None and row.window_end is not None else None,
+                row.status == "completed"))
+            for row in rows
+        ]
+
     # --- runs: videos, transcripts, comments ----------------------------------
 
     def save_run(self, record: Record, fetched: FetchTimes | None = None) -> None:
@@ -141,7 +184,9 @@ class Store:
             newest = select(Run.started_at).where(Run.product_id == product_id).order_by(
                 Run.started_at.desc()).limit(1)
             if db.scalar(newest) == started_at:
-                db.execute(update(Product).where(Product.id == product_id).values(
+                # A watched product keeps the keywords it was given by `watch`.
+                db.execute(update(Product).where(
+                    Product.id == product_id, Product.launch_date.is_(None)).values(
                     keywords=keywords))
             for video in videos:
                 self._save_video(db, product_id, video, started_at, fetched or {})
