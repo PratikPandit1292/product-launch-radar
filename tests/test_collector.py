@@ -356,6 +356,48 @@ def test_recent_run_files_are_kept(tmp_path: Path) -> None:
     assert first.exists()
 
 
+def test_cached_parts_leave_a_newer_run_file_after_30_days(tmp_path: Path) -> None:
+    a, b = ids(2)
+    s = make(tmp_path, FakeVideo(a))
+    s.collector.collect("Phone")
+    s.world.videos.append(FakeVideo(b))
+    s.clock.now = START + timedelta(days=20)
+    second = s.collector.collect("Phone").path  # a from the cache, b fetched now
+    before = json.loads(second.read_text(encoding="utf-8"))
+    assert before["fetched_at"] == {
+        "comments": {a: START.isoformat()}, "transcript": {a: START.isoformat()}}
+
+    s.clock.now = START + timedelta(days=31)
+    third = s.collector.collect("Phone")
+    counts = third.summary.counts
+    assert (counts["run_files_purged"], counts["run_file_parts_purged"]) == (1, 2)
+    after = json.loads(second.read_text(encoding="utf-8"))
+    old, new = after["videos"]
+    assert old["comments"] == {"video_id": a, "status": "purged", "comments": []}
+    assert old["transcript"] == {"video_id": a, "status": "purged", "transcript": None}
+    assert old["details"] == before["videos"][0]["details"]  # fetched by the run itself
+    assert new == before["videos"][1]
+
+    s.clock.now += timedelta(days=1)
+    assert s.collector.purge_old_runs() == (0, 0)  # nothing left to remove
+
+
+def test_a_run_file_without_fetch_times_uses_the_cache(tmp_path: Path) -> None:
+    a = ids(1)[0]
+    s = make(tmp_path, FakeVideo(a))
+    s.collector.collect("Phone")
+    s.clock.now = START + timedelta(days=20)
+    second = s.collector.collect("Phone").path
+    record = json.loads(second.read_text(encoding="utf-8"))
+    del record["fetched_at"]  # as written before this field existed
+    second.write_text(json.dumps(record), encoding="utf-8")
+
+    s.clock.now = START + timedelta(days=31)
+    s.collector.collect("Phone")  # also empties the cache, but only afterwards
+    (video,) = json.loads(second.read_text(encoding="utf-8"))["videos"]
+    assert video["comments"]["status"] == video["transcript"]["status"] == "purged"
+
+
 # --- saving to the database (ADR-0003) ------------------------------------------
 
 

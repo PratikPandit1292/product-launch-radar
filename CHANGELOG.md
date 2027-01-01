@@ -25,6 +25,9 @@ Every pull request adds one line under **[Unreleased]**.
   (M4 step 2, part 3).
 
 ### Fixed
+- Run files no longer keep reused comments and transcripts past 30 days: they record when each
+  part was really fetched, and the clean-up in `collect` removes the parts that are too old
+  (NFR-07).
 - A video whose every piece failed came back from the database with the verdict "None" as text.
 
 ## [0.3.0] - 2026-12-30: M3, aggregation and evaluation

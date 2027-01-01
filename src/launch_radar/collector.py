@@ -24,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from launch_radar.cache import RETENTION_DAYS, JsonCache
+from launch_radar.cache import RETENTION_DAYS, JsonCache, fetch_times
 from launch_radar.db.store import FetchTimes
 from launch_radar.naming import slugify as slugify  # re-exported for the other steps
 from launch_radar.search import MAX_VIDEOS, build_queries, collect_videos
@@ -34,6 +34,7 @@ from launch_radar.youtube import MAX_RESULTS_PER_PAGE, CommentsResult, VideoDeta
 logger = logging.getLogger(__name__)
 
 RUN_SCHEMA_VERSION = 1
+PURGED = "purged"  # the status of a part removed from a run file by the 30-day deletion
 DEFAULT_RUNS_DIR = Path("data/runs")
 TRANSCRIPT_PAUSE_S = 1.0  # between real transcript requests, to look less like a bot (R1)
 MAX_CONSECUTIVE_BLOCKS = 3  # stop asking for transcripts after this many blocks in a row
@@ -129,8 +130,10 @@ class Collector:
             stage_seconds[name] = round(self._timer() - began, 3)
 
         began = self._timer()
+        # Run files first: for older ones, only the cache knows when a part was fetched.
+        purged = self.purge_old_runs(RETENTION_DAYS)
+        counts["run_files_purged"], counts["run_file_parts_purged"] = purged
         self._cache.purge_older_than(RETENTION_DAYS)
-        counts["run_files_purged"] = self.purge_old_runs(RETENTION_DAYS)
         counts["db_rows_purged"] = sum(self._store.purge(self._clock()).values())
         stage("cleanup", began)
 
@@ -190,6 +193,11 @@ class Collector:
         record: dict[str, Any] = {
             "schema": RUN_SCHEMA_VERSION,
             "summary": asdict(summary),
+            "fetched_at": {
+                kind: {video_id: time.isoformat()
+                       for (k, video_id), time in fetched.items() if k == kind}
+                for kind in ("comments", "transcript")
+            },
             "videos": [asdict(video) for video in videos],
         }
         path = self._write_run(product_name, started_at, record)
@@ -269,26 +277,51 @@ class Collector:
         folder.mkdir(parents=True, exist_ok=True)
         stamp = started_at.astimezone(UTC).strftime("%Y-%m-%dT%H-%M-%SZ")
         path = folder / f"{stamp}.json"
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        _write_json(path, record)
         return path
 
-    def purge_old_runs(self, days: int = RETENTION_DAYS) -> int:
-        """Delete run files started more than `days` ago (NFR-07). Returns how many."""
+    def purge_old_runs(self, days: int = RETENTION_DAYS) -> tuple[int, int]:
+        """Delete run files started more than `days` ago, and from newer files the comments
+        and transcripts that came from the cache and were fetched that long ago (NFR-07).
+        Returns how many files, and how many of those parts."""
         if not self._runs_dir.is_dir():
-            return 0
+            return 0, 0
         cutoff = self._clock() - timedelta(days=days)
-        deleted = 0
+        deleted = parts = 0
         for path in self._runs_dir.glob("*/*.json*"):
             try:
                 if path.suffix == ".tmp":
                     raise ValueError("leftover from an interrupted write")
                 record = json.loads(path.read_text(encoding="utf-8"))
                 expired = datetime.fromisoformat(record["summary"]["started_at"]) < cutoff
+                removed = 0 if expired else self._remove_old_parts(record, cutoff)
             except (OSError, ValueError, KeyError, TypeError):
                 expired = True  # unusable, and may still hold YouTube data
             if expired:
                 path.unlink()
                 deleted += 1
-        return deleted
+            elif removed:
+                _write_json(path, record)
+                parts += removed
+        return deleted, parts
+
+    def _remove_old_parts(self, record: dict[str, Any], cutoff: datetime) -> int:
+        """Empty every part fetched before `cutoff` and mark it "purged". Returns how many."""
+        old = {key for key, time in fetch_times(record, self._cache).items() if time < cutoff}
+        empties: tuple[tuple[str, dict[str, Any]], ...] = (
+            ("comments", {"comments": []}), ("transcript", {"transcript": None}))
+        removed = 0
+        for video in record["videos"]:
+            video_id = str(video["details"]["video_id"])
+            for kind, empty in empties:
+                if (kind, video_id) in old and video[kind]["status"] != PURGED:
+                    video[kind] = {"video_id": video_id, "status": PURGED, **empty}
+                    removed += 1
+        return removed
+
+
+def _write_json(path: Path, record: dict[str, Any]) -> None:
+    """Write the whole file or nothing: a crash never leaves half a file."""
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)

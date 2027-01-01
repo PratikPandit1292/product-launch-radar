@@ -99,6 +99,29 @@ def test_the_cache_says_when_comments_were_really_fetched(built_db: Engine, data
         (V1, fetched), (V2, DAY2)}
 
 
+def test_the_run_file_itself_can_say_when_parts_were_fetched(
+    built_db: Engine, tmp_path: Path
+) -> None:
+    fetched = DAY1 - timedelta(days=3)
+    write(tmp_path / "runs/phone-x/1.json", {
+        **run(DAY1, video(V1), video(V2)),
+        "fetched_at": {"comments": {V1: fetched.isoformat()}, "transcript": {}}})
+    import_(built_db, tmp_path)
+    assert {(c.comment_id[:11], c.fetched_at) for c in rows(built_db, Comment)} == {
+        (V1, fetched), (V2, DAY1)}
+
+
+def test_a_run_file_with_purged_parts_is_still_imported(
+    built_db: Engine, tmp_path: Path
+) -> None:
+    purged = video(V1)
+    purged["comments"] = {"video_id": V1, "status": "purged", "comments": []}
+    purged["transcript"] = {"video_id": V1, "status": "purged", "transcript": None}
+    write(tmp_path / "runs/phone-x/1.json", run(DAY1, purged, video(V2)))
+    result = import_(built_db, tmp_path)
+    assert result.skipped == [] and result.counts["runs"] == 1
+
+
 def test_data_over_30_days_is_not_kept(built_db: Engine, data: Path) -> None:
     result = import_(built_db, data, days_later=31)
     assert result.purged["videos"] == 2 and result.purged["extractions"] == 2
