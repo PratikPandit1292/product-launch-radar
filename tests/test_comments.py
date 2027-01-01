@@ -1,20 +1,27 @@
 import json
 import re
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import Engine
 
 from launch_radar.comments import (
     CommentClassifier,
     CommentRunner,
+    CommentStore,
     RunComments,
     default_comment_runner,
     load_run_comments,
+    run_comments_from_record,
     split_batches,
 )
 from launch_radar.config import Settings
+from launch_radar.db import DatabaseError
+from launch_radar.db.store import Store
+from launch_radar.extract import run_file_path
 from launch_radar.llm import (
     LLMReply,
     LLMRequestError,
@@ -75,6 +82,46 @@ def batch_size(turns: list[Turn]) -> int:
     return int(found.group(1))
 
 
+class FakeStore:
+    """Keeps in memory what the database would: labelled comments only, without their text."""
+
+    def __init__(self, *, fail_on: str = "", purged: dict[str, int] | None = None) -> None:
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.fail_on = fail_on  # saving this video raises
+        self.purged = purged or {}
+        self.purged_at: list[datetime] = []
+        self.loads = 0
+        self.saves: list[dict[str, Any]] = []
+
+    def load_extractions(self, product: str) -> list[dict[str, Any]]:
+        self.loads += 1
+        found: dict[str, list[dict[str, Any]]] = {}
+        for row in self.rows.values():
+            found.setdefault(row["comment_id"].split("-")[0], []).append(row)
+        analysed: list[dict[str, Any]] = [
+            {"source_type": "video", "video_id": "v1", "status": "ok", "prompt_version": "v2"}
+        ]
+        return analysed + [
+            {"source_type": "comments", "video_id": v, "comments": rows}
+            for v, rows in found.items()
+        ]
+
+    def save_comment_labels(self, record: dict[str, Any]) -> int:
+        if record["video_id"] == self.fail_on:
+            raise DatabaseError("cannot connect")
+        self.saves.append(record)
+        ok = [r for r in record["comments"] if r["status"] == "ok"]
+        for row in ok:
+            self.rows[row["comment_id"]] = {
+                **row, "text": "", "prompt_version": record["prompt_version"]
+            }
+        return len(ok)
+
+    def purge(self, now: datetime) -> dict[str, int]:
+        self.purged_at.append(now)
+        return self.purged
+
+
 def classifier(client: FakeLLM) -> tuple[str, CommentClassifier]:
     return client.name, CommentClassifier(client, sleep=lambda s: None, jitter=lambda: 0.0)
 
@@ -98,9 +145,10 @@ def source(**counts: int) -> RunComments:
 
 
 def runner(tmp_path: Path, *clients: FakeLLM, lines: list[str] | None = None,
-           batch_size: int = 50) -> CommentRunner:
+           batch_size: int = 50, store: CommentStore | None = None) -> CommentRunner:
     return CommentRunner(
         [classifier(c) for c in clients],
+        store=store or FakeStore(),
         out_dir=tmp_path,
         batch_size=batch_size,
         clock=lambda: NOW,
@@ -195,7 +243,9 @@ def test_wrong_numbers_are_sent_back_and_fixed(tmp_path: Path) -> None:
 
 def test_failed_batch_is_logged_and_retried_next_time(tmp_path: Path) -> None:
     main = FakeLLM("gemini", "nope", "nope", "nope", "nope")  # first batch never fits
-    summary = runner(tmp_path, main, batch_size=2).run(source(v1=4))
+    store = FakeStore()
+    summary = runner(tmp_path, main, batch_size=2, store=store).run(source(v1=4))
+    assert list(store.rows) == ["v1-c002", "v1-c003"]
     data = saved(tmp_path, "v1")
     assert data["status"] == "partial"
     assert [r["status"] for r in data["comments"]] == ["failed", "failed", "ok", "ok"]
@@ -206,7 +256,7 @@ def test_failed_batch_is_logged_and_retried_next_time(tmp_path: Path) -> None:
 
     again = FakeLLM("gemini")
     lines: list[str] = []
-    runner(tmp_path, again, lines=lines, batch_size=2).run(source(v1=4))
+    runner(tmp_path, again, lines=lines, batch_size=2, store=store).run(source(v1=4))
     assert again.comments_sent() == 2  # only the two that failed
     assert saved(tmp_path, "v1")["status"] == "ok"
     assert lines == ["[1/1] v1: ok, 2/2 new comments labelled, 2 already done"]
@@ -221,39 +271,138 @@ def test_refused_request_fails_the_batch_without_failover(tmp_path: Path) -> Non
 
 
 def test_new_comments_only_are_sent_and_redo_sends_all(tmp_path: Path) -> None:
-    runner(tmp_path, FakeLLM("gemini")).run(source(v1=3))
+    store = FakeStore()
+    runner(tmp_path, FakeLLM("gemini"), store=store).run(source(v1=3))
     more = FakeLLM("gemini")
-    summary = runner(tmp_path, more).run(source(v1=5))
+    summary = runner(tmp_path, more, store=store).run(source(v1=5))
     assert more.comments_sent() == 2
     assert summary.counts["comments_already_done"] == 3
-    assert len(saved(tmp_path, "v1")["comments"]) == 5
+    rows = saved(tmp_path, "v1")["comments"]
+    assert [r["text"] for r in rows] == [f"comment {i} text" for i in range(5)]
+    assert {tuple(r) for r in rows} == {tuple(rows[-1])}  # old and new rows look the same
+    # Labels already saved are not saved again, so they keep their date for the 30 days.
+    assert [r["comment_id"] for r in store.saves[-1]["comments"]] == ["v1-c003", "v1-c004"]
 
     lines: list[str] = []
     same = FakeLLM("gemini")
-    summary = runner(tmp_path, same, lines=lines).run(source(v1=5))
+    summary = runner(tmp_path, same, lines=lines, store=store).run(source(v1=5))
     assert same.calls == []
     assert summary.counts["videos_already_done"] == 1
     assert lines == ["[1/1] v1: already done (5 comments)"]
 
     redo = FakeLLM("gemini", sentiment="negative")
-    runner(tmp_path, redo).run(source(v1=5), redo=True)
+    runner(tmp_path, redo, store=store).run(source(v1=5), redo=True)
     assert redo.comments_sent() == 5
     assert {r["sentiment"] for r in saved(tmp_path, "v1")["comments"]} == {"negative"}
 
 
-def test_old_prompt_version_or_broken_file_is_done_again(tmp_path: Path) -> None:
-    runner(tmp_path, FakeLLM("gemini")).run(source(v1=2))
-    path = tmp_path / "phone-x" / "v1.comments.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data["prompt_version"] = "c0"
-    path.write_text(json.dumps(data), encoding="utf-8")
+def test_an_old_prompt_version_is_done_again(tmp_path: Path) -> None:
+    store = FakeStore()
+    runner(tmp_path, FakeLLM("gemini"), store=store).run(source(v1=3))
+    store.rows["v1-c000"]["prompt_version"] = store.rows["v1-c002"]["prompt_version"] = "c0"
     again = FakeLLM("gemini")
-    runner(tmp_path, again).run(source(v1=2))
+    runner(tmp_path, again, store=store).run(source(v1=3))
+    assert again.comments_sent() == 2  # decided per comment
+    assert {r["prompt_version"] for r in store.rows.values()} == {COMMENT_PROMPT_VERSION}
+
+
+def test_done_comes_from_the_store_even_when_the_files_are_gone(tmp_path: Path) -> None:
+    store = FakeStore()
+    runner(tmp_path, FakeLLM("gemini"), store=store).run(source(v1=3, v2=2))
+    shutil.rmtree(tmp_path / "phone-x")
+    again = FakeLLM("gemini")
+    summary = runner(tmp_path, again, store=store).run(source(v1=3, v2=2))
+    assert again.calls == []
+    assert summary.counts["videos_already_done"] == 2
+    assert summary.counts["comments_already_done"] == 5
+    assert store.loads == 2  # once per run, not once per video
+
+
+def test_files_alone_do_not_make_a_comment_done(tmp_path: Path) -> None:
+    runner(tmp_path, FakeLLM("gemini")).run(source(v1=2))
+    again = FakeLLM("gemini")
+    runner(tmp_path, again, store=FakeStore()).run(source(v1=2))
     assert again.comments_sent() == 2
-    path.write_text("{broken", encoding="utf-8")
+
+
+def test_the_database_is_saved_before_the_file(tmp_path: Path) -> None:
+    path = tmp_path / "phone-x" / "v1.comments.json"
+    file_was_there: list[bool] = []
+
+    class Watching(FakeStore):
+        def save_comment_labels(self, record: dict[str, Any]) -> int:
+            file_was_there.append(path.exists())
+            return super().save_comment_labels(record)
+
+    runner(tmp_path, FakeLLM("gemini"), store=Watching()).run(source(v1=2))
+    assert file_was_there == [False]
+    assert path.exists()
+
+
+def test_a_database_error_stops_the_run_and_keeps_earlier_videos(tmp_path: Path) -> None:
+    store = FakeStore(fail_on="v2")
+    main = FakeLLM("gemini")
+    with pytest.raises(DatabaseError, match="cannot connect"):
+        runner(tmp_path, main, store=store).run(source(v1=2, v2=3, v3=1))
+    assert main.comments_sent() == 5  # the third video was never sent
+    assert list(store.rows) == ["v1-c000", "v1-c001"]
+    assert [p.name for p in (tmp_path / "phone-x").iterdir()] == ["v1.comments.json"]
+
+    store.fail_on = ""
+    again = FakeLLM("gemini")
+    runner(tmp_path, again, store=store).run(source(v1=2, v2=3, v3=1))
+    assert again.comments_sent() == 4  # continues where it stopped
+
+
+def test_run_purges_files_and_database_first(tmp_path: Path) -> None:
+    old = tmp_path / "phone-x" / "gone.comments.json"
+    old.parent.mkdir()
+    old.write_text(json.dumps({"created_at": "2026-11-01T00:00:00+00:00"}), encoding="utf-8")
+    store = FakeStore(purged={"comments": 4, "extractions": 3})
+    summary = runner(tmp_path, FakeLLM("gemini"), store=store).run(source(v1=1))
+    assert not old.exists()
+    assert (summary.counts["files_purged"], summary.counts["db_rows_purged"]) == (1, 7)
+    assert store.purged_at == [NOW]
+
+
+def test_comments_with_the_real_database(tmp_path: Path, built_db: Engine) -> None:
+    store = Store(built_db)
+    texts = ["the camera is good", "battery drains fast", "camera mast hai bhai"]
+    store.save_run({
+        "summary": {"product": "Phone X", "keywords": [], "started_at": NOW.isoformat()},
+        "videos": [{
+            "details": {"video_id": "v1", "title": "First"},
+            "comments": {"video_id": "v1", "status": "ok", "comments": [
+                {"comment_id": f"c{i}", "text": text, "like_count": i,
+                 "published_at": "2026-12-20T10:00:00Z"} for i, text in enumerate(texts)]},
+            "transcript": {"video_id": "v1", "status": "no_captions", "transcript": None},
+        }],
+    })
+    loaded = store.load_run("Phone X")
+    assert loaded is not None
+    run = run_comments_from_record(loaded, run_file_path(loaded, tmp_path / "runs"))
+
+    # Two batches: the first never fits the form, so its comments are tried again.
+    first = FakeLLM("gemini", "nope", "nope", "nope", "nope")
+    summary = runner(tmp_path, first, batch_size=2, store=store).run(run)
+    assert (summary.counts["comments_ok"], summary.counts["comments_failed"]) == (1, 2)
+    second = FakeLLM("gemini")
+    runner(tmp_path, second, store=store).run(run)
+    assert second.comments_sent() == 2
+
+    (record,) = store.load_extractions("Phone X")
+    copy = saved(tmp_path, "v1")
+    assert copy["run_file"].endswith("runs/phone-x/2026-12-27T10-00-00Z.json")
+    assert [r["text"] for r in copy["comments"]] == texts
+    by_id = {r["comment_id"]: r for r in record["comments"]}
+    assert [by_id[r["comment_id"]] for r in copy["comments"]] == [
+        {**r, "prompt_version": COMMENT_PROMPT_VERSION} for r in copy["comments"]
+    ]
+
     third = FakeLLM("gemini")
-    runner(tmp_path, third).run(source(v1=2))
-    assert third.comments_sent() == 2
+    summary = runner(tmp_path, third, store=store).run(run)
+    assert third.calls == []
+    assert summary.counts["comments_already_done"] == 3
 
 
 def test_used_up_main_hands_over_to_backup(tmp_path: Path) -> None:
@@ -336,7 +485,7 @@ def test_long_comments_are_cut_in_the_prompt_but_kept_in_the_file(tmp_path: Path
     assert saved(tmp_path, "v1")["comments"][0]["text"] == long.text
 
 
-# --- reading a run file ------------------------------------------------------------
+# --- reading a run -----------------------------------------------------------------
 
 
 def test_load_run_comments(tmp_path: Path) -> None:
@@ -361,13 +510,17 @@ def test_load_run_comments(tmp_path: Path) -> None:
     assert "v2" not in loaded.by_video
     assert loaded.titles == {"v1": "First", "v2": "Second"}
     assert loaded.prep_counts["lang_other"] == 1
+    assert run_comments_from_record(run, path) == loaded
     path.write_text("{", encoding="utf-8")
     with pytest.raises(ValueError, match="not a readable run file"):
         load_run_comments(path)
+    with pytest.raises(ValueError, match="not a readable run file"):
+        run_comments_from_record({"summary": {"product": "Phone X"}}, path)
 
 
 def test_default_runner_builds_without_network() -> None:
-    built = default_comment_runner(Settings(gemini_api_key="g", groq_api_key="q"), print)
+    settings = Settings(gemini_api_key="g", groq_api_key="q")
+    built = default_comment_runner(settings, print, FakeStore())
     assert isinstance(built, CommentRunner)
 
 

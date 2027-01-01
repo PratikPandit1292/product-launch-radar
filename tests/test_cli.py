@@ -6,13 +6,22 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 from sqlalchemy import Engine
 
 import dbtools
-from launch_radar.cli import EXIT_FAILED, EXIT_OK, EXIT_USAGE, build_parser, main, open_store
+from launch_radar.cli import (
+    EXIT_FAILED,
+    EXIT_OK,
+    EXIT_USAGE,
+    OpenStore,
+    build_parser,
+    main,
+    open_store,
+)
 from launch_radar.collector import RunResult, RunSummary
 from launch_radar.comments import CommentSummary, RunComments
 from launch_radar.config import Settings
@@ -286,6 +295,25 @@ class FakeRunner:
         )
 
 
+SAVED_RUN: dict[str, Any] = {
+    "summary": {"product": "Phone X", "started_at": "2026-12-24T10:00:00+00:00"}, "videos": []
+}
+
+
+def database_with(run: dict[str, Any] | None) -> OpenStore:
+    """A database that only knows this newest run (None: no run yet)."""
+
+    class OneRun(Store):
+        def load_run(self, product: str) -> dict[str, Any] | None:
+            return run
+
+    @contextmanager
+    def opened(settings: Settings) -> Iterator[Store]:
+        yield OneRun(connect("postgresql://u@127.0.0.1:1/unused"))
+
+    return opened
+
+
 def write_run_file(runs_dir: Path, body: str | None = None) -> Path:
     folder = runs_dir / "phone-x"
     folder.mkdir(parents=True)
@@ -300,6 +328,7 @@ def run_extract_cli(
     runner: FakeRunner,
     runs_dir: Path,
     settings: Settings | None = None,
+    saved: dict[str, Any] | None = SAVED_RUN,
 ) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     code = main(
@@ -308,8 +337,9 @@ def run_extract_cli(
         make_collector=lambda s, store: FakeCollector(),
         out=out,
         err=err,
-        make_runner=lambda s, progress: runner,
+        make_runner=lambda s, progress, store: runner,
         runs_dir=runs_dir,
+        open_store=database_with(saved),
     )
     output, errors = out.getvalue(), err.getvalue()
     assert SECRET not in output + errors
@@ -328,7 +358,7 @@ def test_extract_parses_its_options() -> None:
 
 
 def test_extract_success_uses_the_newest_run_and_prints_summary(tmp_path: Path) -> None:
-    path = write_run_file(tmp_path)
+    path = tmp_path / "phone-x" / "2026-12-24T10-00-00Z.json"  # from the start time
     runner = FakeRunner()
     code, out, err = run_extract_cli(
         ["extract", "  Phone   X ", "--limit", "2", "--video", "v1", "--redo"], runner, tmp_path
@@ -353,7 +383,6 @@ def test_extract_with_an_explicit_run_file(tmp_path: Path) -> None:
 
 
 def test_extract_needs_a_key(tmp_path: Path) -> None:
-    write_run_file(tmp_path)
     runner = FakeRunner()
     code, _, err = run_extract_cli(["extract", "Phone X"], runner, tmp_path, Settings())
     assert code == EXIT_USAGE
@@ -362,7 +391,6 @@ def test_extract_needs_a_key(tmp_path: Path) -> None:
 
 
 def test_extract_warns_when_only_the_backup_is_set(tmp_path: Path) -> None:
-    write_run_file(tmp_path)
     code, _, err = run_extract_cli(
         ["extract", "Phone X"], FakeRunner(), tmp_path, Settings(groq_api_key=SECRET)
     )
@@ -370,8 +398,9 @@ def test_extract_warns_when_only_the_backup_is_set(tmp_path: Path) -> None:
     assert "only the backup (Groq) is used" in err
 
 
-def test_extract_without_a_run_file_exits_2(tmp_path: Path) -> None:
-    code, _, err = run_extract_cli(["extract", "Phone X"], FakeRunner(), tmp_path)
+def test_extract_without_a_run_exits_2(tmp_path: Path) -> None:
+    write_run_file(tmp_path)  # a file alone is not enough: the run comes from the database
+    code, _, err = run_extract_cli(["extract", "Phone X"], FakeRunner(), tmp_path, saved=None)
     assert code == EXIT_USAGE
     assert 'launch-radar collect "Phone X"' in err
     code, _, err = run_extract_cli(
@@ -381,15 +410,48 @@ def test_extract_without_a_run_file_exits_2(tmp_path: Path) -> None:
     assert "nope.json" in err
 
 
-def test_extract_with_a_broken_run_file_exits_1(tmp_path: Path) -> None:
-    write_run_file(tmp_path, body="{broken")
-    code, _, err = run_extract_cli(["extract", "Phone X"], FakeRunner(), tmp_path)
+def test_extract_with_a_broken_run_exits_1(tmp_path: Path) -> None:
+    path = write_run_file(tmp_path, body="{broken")
+    code, _, err = run_extract_cli(
+        ["extract", "Phone X", "--run", str(path)], FakeRunner(), tmp_path)
     assert code == EXIT_FAILED
     assert "not a readable run file" in err
+    code, _, err = run_extract_cli(
+        ["extract", "Phone X"], FakeRunner(), tmp_path, saved={"summary": {}})
+    assert code == EXIT_FAILED
+    assert "not a readable run" in err
+
+
+@pytest.mark.parametrize("command", ["extract", "comments"])
+def test_analysis_checks_the_database_before_any_llm_call(command: str) -> None:
+    def never(*args: object) -> FakeRunner:
+        raise AssertionError("the run must not start")
+
+    for url, expected, message in (
+        ("", EXIT_USAGE, "DATABASE_URL is not set"),
+        ("postgresql://u:s3cret@127.0.0.1:1/x", EXIT_FAILED, "cannot connect"),
+    ):
+        err = io.StringIO()
+        code = main([command, "Phone X"], out=io.StringIO(), err=err, make_runner=never,
+                    load_settings=lambda u=url: Settings(  # type: ignore[misc]
+                        gemini_api_key=SECRET, groq_api_key=SECRET, database_url=u))
+        errors = err.getvalue()
+        assert code == expected and message in errors
+        assert errors.count("\n") == 1 and "s3cret" not in errors
+
+
+def test_a_database_lost_halfway_exits_1_and_says_how_to_go_on(tmp_path: Path) -> None:
+    lost = DatabaseError("cannot connect")
+    for code, out, err in (
+        run_extract_cli(["extract", "Phone X"], FakeRunner(error=lost), tmp_path),
+        run_comments_cli(["comments", "Phone X"], FakeCommentRunner(error=lost), tmp_path),
+    ):
+        assert (code, out) == (EXIT_FAILED, "")
+        assert "Error: cannot connect" in err
+        assert "Finished videos are saved; run again to continue." in err
 
 
 def test_extract_stopped_early_exits_1(tmp_path: Path) -> None:
-    write_run_file(tmp_path)
     code, out, err = run_extract_cli(
         ["extract", "Phone X"], FakeRunner(stopped="gemini: used up; groq: used up"), tmp_path
     )
@@ -399,7 +461,6 @@ def test_extract_stopped_early_exits_1(tmp_path: Path) -> None:
 
 
 def test_extract_ctrl_c_exits_1(tmp_path: Path) -> None:
-    write_run_file(tmp_path)
     code, _, err = run_extract_cli(
         ["extract", "Phone X"], FakeRunner(error=KeyboardInterrupt()), tmp_path
     )
@@ -408,7 +469,6 @@ def test_extract_ctrl_c_exits_1(tmp_path: Path) -> None:
 
 
 def test_extract_progress_lines_go_to_stdout(tmp_path: Path) -> None:
-    write_run_file(tmp_path)
     out = io.StringIO()
 
     class Talking(FakeRunner):
@@ -421,8 +481,9 @@ def test_extract_progress_lines_go_to_stdout(tmp_path: Path) -> None:
         load_settings=lambda: Settings(gemini_api_key=SECRET),
         out=out,
         err=io.StringIO(),
-        make_runner=lambda s, progress: Talking(progress),
+        make_runner=lambda s, progress, store: Talking(progress),
         runs_dir=tmp_path,
+        open_store=database_with(SAVED_RUN),
     )
     assert code == EXIT_OK
     assert out.getvalue().startswith("[1/1] en vid00000001: ok\n")
@@ -472,7 +533,7 @@ class FakeCommentRunner:
 
 def run_comments_cli(
     argv: list[str], runner: FakeCommentRunner, runs_dir: Path,
-    settings: Settings | None = None,
+    settings: Settings | None = None, saved: dict[str, Any] | None = SAVED_RUN,
 ) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     code = main(
@@ -481,7 +542,8 @@ def run_comments_cli(
         out=out,
         err=err,
         runs_dir=runs_dir,
-        make_comment_runner=lambda s, progress: runner,
+        open_store=database_with(saved),
+        make_comment_runner=lambda s, progress, store: runner,
     )
     output, errors = out.getvalue(), err.getvalue()
     assert SECRET not in output + errors
@@ -489,7 +551,7 @@ def run_comments_cli(
 
 
 def test_comments_success_prints_summary(tmp_path: Path) -> None:
-    path = write_run_file(tmp_path)
+    path = tmp_path / "phone-x" / "2026-12-24T10-00-00Z.json"  # from the start time
     runner = FakeCommentRunner()
     code, out, err = run_comments_cli(
         ["comments", "Phone X", "--limit", "2", "--redo"], runner, tmp_path
@@ -506,10 +568,10 @@ def test_comments_success_prints_summary(tmp_path: Path) -> None:
 
 
 def test_comments_usage_errors(tmp_path: Path) -> None:
-    code, _, err = run_comments_cli(["comments", "Phone X"], FakeCommentRunner(), tmp_path)
+    code, _, err = run_comments_cli(
+        ["comments", "Phone X"], FakeCommentRunner(), tmp_path, saved=None)
     assert code == EXIT_USAGE
     assert 'launch-radar collect "Phone X"' in err
-    write_run_file(tmp_path)
     code, _, err = run_comments_cli(
         ["comments", "Phone X"], FakeCommentRunner(), tmp_path, Settings()
     )
@@ -518,29 +580,27 @@ def test_comments_usage_errors(tmp_path: Path) -> None:
 
 
 def test_comments_failures_exit_1(tmp_path: Path) -> None:
-    write_run_file(tmp_path, body="{")
-    code, _, err = run_comments_cli(["comments", "Phone X"], FakeCommentRunner(), tmp_path)
+    path = write_run_file(tmp_path, body="{")
+    code, _, err = run_comments_cli(
+        ["comments", "Phone X", "--run", str(path)], FakeCommentRunner(), tmp_path)
     assert code == EXIT_FAILED
     assert "not a readable run file" in err
 
-    good = tmp_path / "good"
-    write_run_file(good)
     code, out, err = run_comments_cli(
-        ["comments", "Phone X"], FakeCommentRunner(stopped="all used up"), good
+        ["comments", "Phone X"], FakeCommentRunner(stopped="all used up"), tmp_path
     )
     assert code == EXIT_FAILED
     assert "Sentiment" in out
     assert "every LLM provider is out: all used up" in err
 
     code, _, err = run_comments_cli(
-        ["comments", "Phone X"], FakeCommentRunner(error=KeyboardInterrupt()), good
+        ["comments", "Phone X"], FakeCommentRunner(error=KeyboardInterrupt()), tmp_path
     )
     assert code == EXIT_FAILED
     assert "run again to continue" in err
 
 
 def test_comments_progress_goes_to_stdout(tmp_path: Path) -> None:
-    write_run_file(tmp_path)
     out = io.StringIO()
 
     class Talking(FakeCommentRunner):
@@ -554,7 +614,8 @@ def test_comments_progress_goes_to_stdout(tmp_path: Path) -> None:
         out=out,
         err=io.StringIO(),
         runs_dir=tmp_path,
-        make_comment_runner=lambda s, progress: Talking(progress),
+        open_store=database_with(SAVED_RUN),
+        make_comment_runner=lambda s, progress, store: Talking(progress),
     )
     assert code == EXIT_OK
     assert out.getvalue().startswith("[1/1] v1: ok\n")

@@ -1,15 +1,19 @@
-"""M2 step 5: turn a run file's transcripts into checked extractions, one file per video.
+"""Turn a run's transcripts into checked extractions, one per video (M2 step 5).
 
 For each video with an English or Hindi transcript: clean it (FR-08), cut it into pieces
 (FR-12), have the LLM fill the form for each piece (FR-13), drop items whose quote is not
-in that piece (R5), combine the pieces into one view of the video, and save it to
-`data/extractions/<product>/<video_id>.json`.
+in that piece (R5), combine the pieces into one view of the video, and save it.
+
+Since M4 step 2 (ADR-0003) the run comes from PostgreSQL (or from a run file) and results go
+to PostgreSQL, which also decides what is already done. Each video is saved there first, then
+copied to `data/extractions/<product>/<video_id>.json`, because topics, totals and the report
+still read those files. A database error stops the run; finished videos stay saved.
 
 Providers follow ADR-0004: the main one (Gemini) answers until its free limit is used up
 or its key is rejected, then the backup (Groq) takes over for the rest of the run. A
 server problem moves only that piece to the backup. One failed piece or video never stops
-the run (NFR-04). Saved files hold quotes from YouTube, so they are deleted after 30 days
-like run files (NFR-07).
+the run (NFR-04). Results hold quotes from YouTube, so rows and files are deleted after 30
+days like run files (NFR-07).
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from launch_radar import prompts
 from launch_radar.cache import RETENTION_DAYS
@@ -98,7 +102,7 @@ def make_client(choice: ProviderChoice, settings: Settings) -> LLMClient:
     )
 
 
-# --- reading a run file ------------------------------------------------------------
+# --- reading a run -----------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -113,33 +117,60 @@ class VideoSource:
 @dataclass(frozen=True)
 class RunVideos:
     product: str
-    run_path: Path
+    run_path: Path  # may not exist when the run came from the database
     videos: list[VideoSource]
     no_transcript: int = 0
     other_language: int = 0
 
 
-def find_latest_run(product: str, runs_dir: Path = DEFAULT_RUNS_DIR) -> Path | None:
-    """The newest run file for a product (file names are UTC times), or None."""
-    files = sorted((runs_dir / slugify(product)).glob("*.json"))
-    return files[-1] if files else None
+def run_file_path(record: dict[str, Any], runs_dir: Path = DEFAULT_RUNS_DIR) -> Path:
+    """Where the collector writes (or wrote) this run's file, named after its start in UTC.
+
+    The file need not exist. Raises `ValueError` if the record is not a run.
+    """
+    try:
+        product = str(record["summary"]["product"])
+        started_at = datetime.fromisoformat(record["summary"]["started_at"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"not a readable run ({type(exc).__name__})") from None
+    if started_at.tzinfo is None:
+        started_at = started_at.replace(tzinfo=UTC)
+    stamp = started_at.astimezone(UTC).strftime("%Y-%m-%dT%H-%M-%SZ")
+    return runs_dir / slugify(product) / f"{stamp}.json"
+
+
+def read_run_file(path: Path) -> Any:
+    """The parsed JSON of a run file. Raises `ValueError` if it cannot be read."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"not a readable run file: {path} ({type(exc).__name__})") from None
+
+
+def run_parts(record: Any, run_path: Path) -> tuple[str, list[dict[str, Any]]]:
+    """A run's product and its video records. Raises `ValueError` if the record is not a run."""
+    try:
+        return str(record["summary"]["product"]), list(record["videos"])
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"not a readable run file: {run_path} ({type(exc).__name__})") from None
 
 
 def load_run_videos(path: Path) -> RunVideos:
-    """The videos of one run file that have an English or Hindi transcript, in run order.
+    """`run_videos_from_record` for a run file. Raises `ValueError` if it is not readable."""
+    return run_videos_from_record(read_run_file(path), path)
 
-    Raises `ValueError` if the file is not a readable run file.
+
+def run_videos_from_record(record: dict[str, Any], run_path: Path) -> RunVideos:
+    """The videos of one run that have an English or Hindi transcript, in run order.
+
+    `record` has the run file's shape (`Store.load_run` returns it too). Raises `ValueError`
+    if it is not a run.
     """
-    try:
-        run = json.loads(path.read_text(encoding="utf-8"))
-        product = str(run["summary"]["product"])
-        records = list(run["videos"])
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise ValueError(f"not a readable run file: {path} ({type(exc).__name__})") from None
+    product, records = run_parts(record, run_path)
     videos: list[VideoSource] = []
     no_transcript = other_language = 0
-    for record in records:
-        transcript = (record.get("transcript") or {}).get("transcript")
+    for video in records:
+        transcript = (video.get("transcript") or {}).get("transcript")
         text = clean_text(str((transcript or {}).get("text") or ""))
         if not transcript or not text:
             no_transcript += 1
@@ -147,7 +178,7 @@ def load_run_videos(path: Path) -> RunVideos:
         if transcript.get("language") not in LANGUAGES:
             other_language += 1
             continue
-        details = record["details"]
+        details = video["details"]
         videos.append(
             VideoSource(
                 video_id=str(details["video_id"]),
@@ -157,7 +188,7 @@ def load_run_videos(path: Path) -> RunVideos:
                 text=text,
             )
         )
-    return RunVideos(product, path, videos, no_transcript, other_language)
+    return RunVideos(product, run_path, videos, no_transcript, other_language)
 
 
 # --- main provider first, backup second --------------------------------------------
@@ -245,7 +276,7 @@ def video_status(pieces: Sequence[PieceOutcome]) -> VideoStatus:
     return "partial" if ok else "failed"
 
 
-# --- the saved file ----------------------------------------------------------------
+# --- the saved record and its JSON copy --------------------------------------------
 
 
 def video_record(
@@ -299,17 +330,6 @@ def write_json(path: Path, data: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def already_done(path: Path) -> bool:
-    """True if this video was fully extracted with the current prompt version."""
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-        return bool(
-            record["status"] == "ok" and record["prompt_version"] == prompts.PROMPT_VERSION
-        )
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-
-
 def purge_old_extractions(
     out_dir: Path, now: datetime, days: int = RETENTION_DAYS
 ) -> int:
@@ -335,6 +355,27 @@ def purge_old_extractions(
 # --- one extract run ---------------------------------------------------------------
 
 
+class ExtractionStore(Protocol):
+    """The part of `db.store.Store` an extract run uses."""
+
+    def load_extractions(self, product: str) -> list[dict[str, Any]]: ...
+
+    def save_video_extraction(self, record: dict[str, Any]) -> None: ...
+
+    def purge(self, now: datetime) -> dict[str, int]: ...
+
+
+def finished_videos(extractions: Iterable[dict[str, Any]]) -> set[str]:
+    """IDs of the videos fully extracted with the current prompt version."""
+    return {
+        str(record["video_id"])
+        for record in extractions
+        if record["source_type"] == "video"
+        and record["status"] == "ok"
+        and record["prompt_version"] == prompts.PROMPT_VERSION
+    }
+
+
 @dataclass(frozen=True)
 class ExtractSummary:
     product: str
@@ -352,12 +393,14 @@ class ExtractionRunner:
         self,
         extractors: Sequence[tuple[str, Extractor]],
         *,
+        store: ExtractionStore,
         out_dir: Path = DEFAULT_EXTRACTIONS_DIR,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         timer: Callable[[], float] = time.monotonic,
         progress: Callable[[str], None] = lambda line: None,
     ) -> None:
         self._failover = FailoverExtractor(extractors)
+        self._store = store
         self._out_dir = out_dir
         self._clock = clock
         self._timer = timer
@@ -375,7 +418,12 @@ class ExtractionRunner:
         counts: Counter[str] = Counter(
             no_transcript=run_videos.no_transcript, other_language=run_videos.other_language
         )
-        counts["files_purged"] = purge_old_extractions(self._out_dir, self._clock())
+        now = self._clock()
+        counts["files_purged"] = purge_old_extractions(self._out_dir, now)
+        counts["db_rows_purged"] = sum(self._store.purge(now).values())
+        done = (
+            set() if redo else finished_videos(self._store.load_extractions(run_videos.product))
+        )
         folder = self._out_dir / slugify(run_videos.product)
         by_model: Counter[str] = Counter()
         failed: list[str] = []
@@ -392,11 +440,10 @@ class ExtractionRunner:
 
         for number, source in enumerate(chosen, start=1):
             label = f"[{number}/{len(chosen)}] {source.language} {source.video_id}"
-            path = folder / f"{source.video_id}.json"
             if stopped:
                 counts["videos_not_done"] += 1
                 continue
-            if not redo and already_done(path):
+            if source.video_id in done:
                 counts["videos_already_done"] += 1
                 self._progress(f"{label}: already done")
                 continue
@@ -408,7 +455,8 @@ class ExtractionRunner:
             record = video_record(
                 source, run_videos.product, run_videos.run_path, pieces, self._clock()
             )
-            write_json(path, record)
+            self._store.save_video_extraction(record)
+            write_json(folder / f"{source.video_id}.json", record)
             status = video_status(pieces)
             counts[f"videos_{status}"] += 1
             for p in pieces:
@@ -482,10 +530,10 @@ class ExtractionRunner:
 
 
 def default_runner(
-    settings: Settings, progress: Callable[[str], None]
+    settings: Settings, progress: Callable[[str], None], store: ExtractionStore
 ) -> ExtractionRunner:
     extractors = [
         (choice.provider, Extractor(make_client(choice, settings)))
         for choice in available_providers(settings)
     ]
-    return ExtractionRunner(extractors, progress=progress)
+    return ExtractionRunner(extractors, store=store, progress=progress)

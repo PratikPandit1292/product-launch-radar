@@ -19,10 +19,12 @@ Exit codes (the scheduler at M4 relies on them):
        unreadable run file, or (extract, comments) every LLM provider ran out before the end,
        (topics, totals, report) a broken topics file, (topics) no LLM answer could be
        used, (report) every LLM provider ran out before the last card (the report is saved), or
-       (collect, db) the database cannot be reached, is not up to date or refused the change
+       (collect, extract, comments, db) the database cannot be reached, is not up to date
+       or refused the change
     2  the command was used wrongly: no API key, an empty product name, (extract,
-       comments) no run file for the product yet, (topics, totals, report) nothing labelled
-       yet, (report) no topics file yet, or (collect, db) no usable DATABASE_URL
+       comments) no run for the product yet, (topics, totals, report) nothing labelled
+       yet, (report) no topics file yet, or (collect, extract,
+       comments, db) no usable DATABASE_URL
 Error messages are one line and never contain the API key.
 """
 
@@ -33,7 +35,7 @@ import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import Protocol, TextIO
+from typing import Any, Protocol, TextIO, TypeVar
 
 import httpx
 
@@ -43,7 +45,7 @@ from launch_radar.comments import (
     CommentSummary,
     RunComments,
     default_comment_runner,
-    load_run_comments,
+    run_comments_from_record,
 )
 from launch_radar.config import Settings
 from launch_radar.db import (
@@ -62,8 +64,9 @@ from launch_radar.extract import (
     RunVideos,
     available_providers,
     default_runner,
-    find_latest_run,
-    load_run_videos,
+    read_run_file,
+    run_file_path,
+    run_videos_from_record,
 )
 from launch_radar.llm import LLMError
 from launch_radar.logging_setup import setup_logging
@@ -90,6 +93,8 @@ from launch_radar.youtube import YouTubeClient, error_reason
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_USAGE = 2
+
+T = TypeVar("T")
 
 
 class RunsCollection(Protocol):
@@ -200,7 +205,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--redo", action="store_true", help="extract again even if a video is already done"
     )
     extract.add_argument(
-        "--run", type=Path, metavar="PATH", help="run file to use (default: the newest)"
+        "--run", type=Path, metavar="PATH",
+        help="use this run file (default: the newest run in the database)",
     )
     comments = commands.add_parser(
         "comments", help="label every comment of one product with sentiment and topics (LLM)"
@@ -213,7 +219,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--redo", action="store_true", help="label again even if comments are already done"
     )
     comments.add_argument(
-        "--run", type=Path, metavar="PATH", help="run file to use (default: the newest)"
+        "--run", type=Path, metavar="PATH",
+        help="use this run file (default: the newest run in the database)",
     )
     topics = commands.add_parser(
         "topics", help="merge one product's topic names into 6 to 10 standard topics (LLM)"
@@ -318,10 +325,12 @@ def main(
     make_collector: Callable[[Settings, Store], RunsCollection] = default_collector,
     out: TextIO | None = None,
     err: TextIO | None = None,
-    make_runner: Callable[[Settings, Callable[[str], None]], ExtractRunning] = default_runner,
+    make_runner: Callable[
+        [Settings, Callable[[str], None], Store], ExtractRunning
+    ] = default_runner,
     runs_dir: Path = DEFAULT_RUNS_DIR,
     make_comment_runner: Callable[
-        [Settings, Callable[[str], None]], CommentRunning
+        [Settings, Callable[[str], None], Store], CommentRunning
     ] = default_comment_runner,
     make_topic_merger: Callable[[Settings], TopicMerging] = default_topic_merger,
     count_totals: Callable[[str], Totals] = build_totals,
@@ -343,9 +352,11 @@ def main(
         print("Error: product name cannot be empty", file=err)
         return EXIT_USAGE
     if args.command == "extract":
-        return run_extract(args, product, settings, make_runner, runs_dir, out, err)
+        return run_extract(args, product, settings, make_runner, open_store, runs_dir, out, err)
     if args.command == "comments":
-        return run_comments(args, product, settings, make_comment_runner, runs_dir, out, err)
+        return run_comments(
+            args, product, settings, make_comment_runner, open_store, runs_dir, out, err
+        )
     if args.command == "topics":
         return run_topics(args, product, settings, make_topic_merger, out, err)
     if args.command == "totals":
@@ -419,59 +430,99 @@ def _llm_keys_ok(settings: Settings, err: TextIO) -> bool:
     return True
 
 
-def _llm_run_file(
-    args: argparse.Namespace, product: str, settings: Settings, runs_dir: Path, err: TextIO
-) -> Path | None:
-    """The run file to analyse, after checking an LLM key is set; None (message printed)
-    when the command cannot start."""
+class NoRunError(Exception):
+    """The product has no run to analyse yet."""
+
+
+def _read_run(
+    args: argparse.Namespace, product: str, store: Store, runs_dir: Path
+) -> tuple[Any, Path]:
+    """The run to analyse, as (record, path of its run file): the file given with --run, or
+    the newest run in the database. Raises `NoRunError`, or `ValueError` if unreadable."""
+    if args.run is not None:
+        if not args.run.is_file():
+            raise NoRunError(str(args.run))
+        return read_run_file(args.run), args.run
+    record = store.load_run(product)
+    if record is None:
+        raise NoRunError("in the database")
+    return record, run_file_path(record, runs_dir)
+
+
+def _analyse_run(
+    args: argparse.Namespace,
+    product: str,
+    settings: Settings,
+    open_store: OpenStore,
+    runs_dir: Path,
+    err: TextIO,
+    parse: Callable[[Any, Path], T],
+    work: Callable[[Store, T], int],
+) -> int:
+    """What `extract` and `comments` share: check the keys, open the database, read the run,
+    then `work` on it. The database stays open until the work is done."""
     if not _llm_keys_ok(settings, err):
-        return None
-    run_path: Path | None = args.run or find_latest_run(product, runs_dir)
-    if run_path is None or not run_path.is_file():
-        where = run_path or runs_dir
-        print(
-            f'Error: no run file found ({where}). Run: launch-radar collect "{product}"',
-            file=err,
-        )
-        return None
-    return run_path
+        return EXIT_USAGE
+    working = False
+    try:
+        with open_store(settings) as store:
+            try:
+                source = parse(*_read_run(args, product, store, runs_dir))
+            except NoRunError as exc:
+                print(
+                    f'Error: no run found ({exc}). Run: launch-radar collect "{product}"',
+                    file=err,
+                )
+                return EXIT_USAGE
+            except ValueError as exc:
+                print(f"Error: {exc}", file=err)
+                return EXIT_FAILED
+            working = True
+            return work(store, source)
+    except NoDatabaseError as exc:
+        print(f"Error: {exc}", file=err)
+        return EXIT_USAGE
+    except DatabaseError as exc:
+        print(f"Error: {exc}", file=err)
+    except KeyboardInterrupt:
+        print("Stopped.", file=err)
+    if working:
+        print("Finished videos are saved; run again to continue.", file=err)
+    return EXIT_FAILED
 
 
 def run_extract(
     args: argparse.Namespace,
     product: str,
     settings: Settings,
-    make_runner: Callable[[Settings, Callable[[str], None]], ExtractRunning],
+    make_runner: Callable[[Settings, Callable[[str], None], Store], ExtractRunning],
+    open_store: OpenStore,
     runs_dir: Path,
     out: TextIO,
     err: TextIO,
 ) -> int:
-    run_path = _llm_run_file(args, product, settings, runs_dir, err)
-    if run_path is None:
-        return EXIT_USAGE
-    try:
-        run_videos = load_run_videos(run_path)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=err)
-        return EXIT_FAILED
-
     def progress(line: str) -> None:
         print(line, file=out, flush=True)
 
-    try:
-        summary = make_runner(settings, progress).run(
+    def work(store: Store, run_videos: RunVideos) -> int:
+        summary = make_runner(settings, progress, store).run(
             run_videos, limit=args.limit, video_ids=args.video_ids, redo=args.redo
         )
-    except KeyboardInterrupt:
-        print("Stopped. Finished videos are saved; run again to continue.", file=err)
-        return EXIT_FAILED
+        print_extract_summary(summary, out)
+        return _stopped_early(summary.stopped, err)
 
-    print_extract_summary(summary, out)
-    if summary.stopped:
-        print(f"Error: stopped early, every LLM provider is out: {summary.stopped}", file=err)
-        print("Finished videos are saved; run again later to continue.", file=err)
-        return EXIT_FAILED
-    return EXIT_OK
+    return _analyse_run(
+        args, product, settings, open_store, runs_dir, err, run_videos_from_record, work
+    )
+
+
+def _stopped_early(reason: str, err: TextIO) -> int:
+    """The exit code, with the message when every LLM provider ran out."""
+    if not reason:
+        return EXIT_OK
+    print(f"Error: stopped early, every LLM provider is out: {reason}", file=err)
+    print("Finished videos are saved; run again later to continue.", file=err)
+    return EXIT_FAILED
 
 
 def print_comment_summary(s: CommentSummary, out: TextIO) -> None:
@@ -519,35 +570,25 @@ def run_comments(
     args: argparse.Namespace,
     product: str,
     settings: Settings,
-    make_runner: Callable[[Settings, Callable[[str], None]], CommentRunning],
+    make_runner: Callable[[Settings, Callable[[str], None], Store], CommentRunning],
+    open_store: OpenStore,
     runs_dir: Path,
     out: TextIO,
     err: TextIO,
 ) -> int:
-    run_path = _llm_run_file(args, product, settings, runs_dir, err)
-    if run_path is None:
-        return EXIT_USAGE
-    try:
-        source = load_run_comments(run_path)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=err)
-        return EXIT_FAILED
-
     def progress(line: str) -> None:
         print(line, file=out, flush=True)
 
-    try:
-        summary = make_runner(settings, progress).run(source, limit=args.limit, redo=args.redo)
-    except KeyboardInterrupt:
-        print("Stopped. Finished videos are saved; run again to continue.", file=err)
-        return EXIT_FAILED
+    def work(store: Store, source: RunComments) -> int:
+        summary = make_runner(settings, progress, store).run(
+            source, limit=args.limit, redo=args.redo
+        )
+        print_comment_summary(summary, out)
+        return _stopped_early(summary.stopped, err)
 
-    print_comment_summary(summary, out)
-    if summary.stopped:
-        print(f"Error: stopped early, every LLM provider is out: {summary.stopped}", file=err)
-        print("Finished videos are saved; run again later to continue.", file=err)
-        return EXIT_FAILED
-    return EXIT_OK
+    return _analyse_run(
+        args, product, settings, open_store, runs_dir, err, run_comments_from_record, work
+    )
 
 
 def print_topic_result(r: TopicResult, out: TextIO) -> None:

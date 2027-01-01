@@ -236,6 +236,14 @@ def test_an_analysis_without_its_video_is_unknown_not_organic(store: Store) -> N
     assert (back["published_at"], back["sponsor_group"]) == ("", "unknown")
 
 
+def test_a_video_with_no_usable_answer_has_no_verdict(store: Store) -> None:
+    record = analysis(DAY1, status="failed")
+    record["combined"] = {"overall_sentiment": None, "aspects": [], "claims": [], "red_flags": []}
+    store.save_video_extraction(record)
+    (back,) = store.load_extractions("Phone X")
+    assert back["combined"] == record["combined"]
+
+
 # --- topics and cards ---------------------------------------------------------------------
 
 

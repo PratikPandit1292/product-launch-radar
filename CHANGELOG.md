@@ -19,6 +19,13 @@ Every pull request adds one line under **[Unreleased]**.
 - `launch-radar collect` also saves each run to the database, so it now needs `DATABASE_URL`.
   The database is checked before any quota is spent. Run files are still written, for the
   evaluation tools (M4 step 2, part 2).
+- `launch-radar extract` and `launch-radar comments` read the newest run from the database, save
+  their results there and use it to skip finished work. They still write the JSON files, which
+  topics, totals and the report read until part 4. `--run` still takes a run file
+  (M4 step 2, part 3).
+
+### Fixed
+- A video whose every piece failed came back from the database with the verdict "None" as text.
 
 ## [0.3.0] - 2026-12-30: M3, aggregation and evaluation
 
