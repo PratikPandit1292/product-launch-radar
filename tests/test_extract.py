@@ -1,5 +1,4 @@
 import json
-import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -30,7 +29,6 @@ from launch_radar.extract import (
     run_file_path,
     run_videos_from_record,
     video_status,
-    write_json,
 )
 from launch_radar.extraction import Aspect, Claim, RedFlag, VideoExtraction
 from launch_radar.gemini_client import GeminiClient
@@ -150,17 +148,15 @@ def runner(
     return ExtractionRunner(
         [extractor(c) for c in clients],
         store=store or FakeStore(),
-        out_dir=tmp_path / "ex",
+        old_files=tmp_path / "ex",
         clock=lambda: NOW,
         timer=lambda: 0.0,
         progress=log.append,
     )
 
 
-def saved(tmp_path: Path, video_id: str = "vid00000001") -> dict[str, Any]:
-    path = tmp_path / "ex" / "phone-x" / f"{video_id}.json"
-    data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
-    return data
+def saved(store: FakeStore, video_id: str = "vid00000001") -> dict[str, Any]:
+    return store.records[video_id]
 
 
 def unavailable() -> list[str | Exception]:
@@ -330,41 +326,43 @@ def test_video_status() -> None:
 
 
 def test_extracts_every_piece_and_drops_fake_quotes(tmp_path: Path) -> None:
+    store = FakeStore()
     assert PARTS == 3
     main = FakeLLM("gemini", default=answer(fake=True))
     lines: list[str] = []
-    summary = runner(tmp_path, main, FakeLLM("groq"), lines=lines).run(videos(source()))
+    summary = runner(tmp_path, main, FakeLLM("groq"), lines=lines, store=store).run(
+        videos(source()))
 
-    data = saved(tmp_path)
+    data = saved(store)
     assert data["status"] == "ok"
     assert data["prompt_version"] == PROMPT_VERSION
     assert data["created_at"] == NOW.isoformat()
-    assert (data["product"], data["language"], data["title"]) == ("Phone X", "en", "SOME TITLE")
+    assert (data["product"], data["language"]) == ("Phone X", "en")
     assert [p["part"] for p in data["pieces"]] == [1, 2, 3]
     assert all(p["model"] == "gemini:gemini-model" for p in data["pieces"])
     assert all((p["quotes_checked"], p["quotes_real"]) == (2, 1) for p in data["pieces"])
     assert all(len(p["result"]["aspects"]) == 1 for p in data["pieces"])  # fake one removed
     assert data["combined"]["overall_sentiment"] == "positive"
     assert [a["name"] for a in data["combined"]["aspects"]] == ["camera"]
-    assert not (tmp_path / "ex" / "phone-x" / "vid00000001.json.tmp").exists()
+    assert not (tmp_path / "ex").exists()  # no JSON copy
 
     c = summary.counts
     assert (c["videos_ok"], c["pieces_ok"], c["quotes_checked"], c["quotes_real"]) == (1, 3, 6, 3)
     assert (c["no_transcript"], c["other_language"]) == (2, 1)
     assert summary.pieces_by_model == {"gemini:gemini-model": 3}
     assert summary.stopped == "" and summary.failed == []
-    assert summary.out_dir == tmp_path / "ex" / "phone-x"
     assert lines == ["[1/1] en vid00000001: ok, 3/3 pieces, 3/6 quotes real (gemini:gemini-model)"]
 
 
 def test_used_up_main_hands_the_rest_of_the_run_to_the_backup(tmp_path: Path) -> None:
+    store = FakeStore()
     main = FakeLLM("gemini", GOOD, ProviderExhaustedError("gemini: daily free limit used up"))
     backup = FakeLLM("groq")
-    summary = runner(tmp_path, main, backup).run(
+    summary = runner(tmp_path, main, backup, store=store).run(
         videos(source("vid00000001"), source("vid00000002"))
     )
-    first = [p["model"] for p in saved(tmp_path, "vid00000001")["pieces"]]
-    second = [p["model"] for p in saved(tmp_path, "vid00000002")["pieces"]]
+    first = [p["model"] for p in saved(store, "vid00000001")["pieces"]]
+    second = [p["model"] for p in saved(store, "vid00000002")["pieces"]]
     assert first == ["gemini:gemini-model", "groq:groq-model", "groq:groq-model"]
     assert second == ["groq:groq-model"] * 3
     assert main.calls == 2  # never asked again after it ran out
@@ -373,27 +371,30 @@ def test_used_up_main_hands_the_rest_of_the_run_to_the_backup(tmp_path: Path) ->
 
 
 def test_rejected_key_switches_to_backup_at_once(tmp_path: Path) -> None:
+    store = FakeStore()
     main = FakeLLM("gemini", ProviderAuthError("gemini: API key rejected (HTTP 400)"))
     backup = FakeLLM("groq")
-    runner(tmp_path, main, backup).run(videos(source()))
+    runner(tmp_path, main, backup, store=store).run(videos(source()))
     assert main.calls == 1
-    assert {p["model"] for p in saved(tmp_path)["pieces"]} == {"groq:groq-model"}
+    assert {p["model"] for p in saved(store)["pieces"]} == {"groq:groq-model"}
 
 
 def test_server_problem_moves_only_that_piece(tmp_path: Path) -> None:
+    store = FakeStore()
     main = FakeLLM("gemini", GOOD, *unavailable())
     backup = FakeLLM("groq")
-    runner(tmp_path, main, backup).run(videos(source()))
-    models = [p["model"] for p in saved(tmp_path)["pieces"]]
+    runner(tmp_path, main, backup, store=store).run(videos(source()))
+    models = [p["model"] for p in saved(store)["pieces"]]
     assert models == ["gemini:gemini-model", "groq:groq-model", "gemini:gemini-model"]
     assert backup.calls == 1
 
 
 def test_server_problem_everywhere_fails_the_piece_only(tmp_path: Path) -> None:
+    store = FakeStore()
     main = FakeLLM("gemini", *unavailable())
     backup = FakeLLM("groq", *[ProviderUnavailableError("groq: server problem")] * 4)
-    summary = runner(tmp_path, main, backup).run(videos(source()))
-    data = saved(tmp_path)
+    summary = runner(tmp_path, main, backup, store=store).run(videos(source()))
+    data = saved(store)
     assert data["status"] == "partial"
     assert [p["status"] for p in data["pieces"]] == ["failed", "ok", "ok"]
     assert "server problem" in data["pieces"][0]["error"]
@@ -402,10 +403,11 @@ def test_server_problem_everywhere_fails_the_piece_only(tmp_path: Path) -> None:
 
 
 def test_wrong_form_fails_the_piece_without_failover(tmp_path: Path) -> None:
+    store = FakeStore()
     main = FakeLLM("gemini", BAD, BAD, BAD, BAD)
     backup = FakeLLM("groq")
-    summary = runner(tmp_path, main, backup).run(videos(source()))
-    data = saved(tmp_path)
+    summary = runner(tmp_path, main, backup, store=store).run(videos(source()))
+    data = saved(store)
     assert data["status"] == "partial"
     assert data["pieces"][0]["status"] == "failed"
     assert data["pieces"][0]["attempts"] == 4
@@ -424,11 +426,10 @@ def test_everything_used_up_stops_and_saves_what_is_done(tmp_path: Path) -> None
     summary = runner(tmp_path, main, backup, lines=lines, store=store).run(
         videos(source("vid00000001"), source("vid00000002"), source("vid00000003"))
     )
-    data = saved(tmp_path, "vid00000001")
+    data = saved(store, "vid00000001")
     assert data["status"] == "partial"
     assert [p["status"] for p in data["pieces"]] == ["ok", "failed", "failed"]
     assert data["pieces"][2]["error"].startswith("not done: ")
-    assert not (tmp_path / "ex" / "phone-x" / "vid00000002.json").exists()
     assert store.records == {"vid00000001": data}
     assert summary.stopped == "used up; used up"
     assert summary.counts["videos_not_done"] == 2
@@ -441,7 +442,6 @@ def test_nothing_saved_when_the_first_piece_finds_everything_used_up(tmp_path: P
     lines: list[str] = []
     store = FakeStore()
     summary = runner(tmp_path, main, lines=lines, store=store).run(videos(source()))
-    assert not (tmp_path / "ex" / "phone-x" / "vid00000001.json").exists()
     assert store.records == {}
     assert summary.counts["videos_not_done"] == 1
     assert lines == ["[1/1] en vid00000001: not done (used up)"]
@@ -454,7 +454,7 @@ def test_rerun_skips_finished_videos_and_retries_partial_ones(tmp_path: Path) ->
     runner(tmp_path, first, store=store).run(
         videos(source("vid00000001", short), source("vid00000002", short))
     )
-    assert saved(tmp_path, "vid00000001")["status"] == "failed"
+    assert saved(store, "vid00000001")["status"] == "failed"
 
     again = FakeLLM("gemini")
     lines: list[str] = []
@@ -462,7 +462,7 @@ def test_rerun_skips_finished_videos_and_retries_partial_ones(tmp_path: Path) ->
         videos(source("vid00000001", short), source("vid00000002", short))
     )
     assert again.calls == 1  # only the failed video was asked again
-    assert saved(tmp_path, "vid00000001")["status"] == "ok"
+    assert saved(store, "vid00000001")["status"] == "ok"
     assert summary.counts["videos_already_done"] == 1
     assert lines[1] == "[2/2] en vid00000002: already done"
 
@@ -488,23 +488,15 @@ def test_finished_videos_need_ok_status_and_current_prompt() -> None:
     ]) == {"done"}
 
 
-def test_done_comes_from_the_store_even_when_the_files_are_gone(tmp_path: Path) -> None:
+def test_done_videos_are_read_from_the_store_once(tmp_path: Path) -> None:
     run = videos(source("vid00000001"), source("vid00000002"))
     store = FakeStore()
     runner(tmp_path, FakeLLM("gemini"), store=store).run(run)
-    shutil.rmtree(tmp_path / "ex")
     again = FakeLLM("gemini")
     summary = runner(tmp_path, again, store=store).run(run)
     assert again.calls == 0
     assert summary.counts["videos_already_done"] == 2
     assert store.loads == 2  # once per run, not once per video
-
-
-def test_files_alone_do_not_make_a_video_done(tmp_path: Path) -> None:
-    runner(tmp_path, FakeLLM("gemini")).run(videos(source()))
-    again = FakeLLM("gemini")
-    runner(tmp_path, again, store=FakeStore()).run(videos(source()))
-    assert again.calls == PARTS
 
 
 def test_an_old_prompt_version_is_done_again(tmp_path: Path) -> None:
@@ -517,21 +509,6 @@ def test_an_old_prompt_version_is_done_again(tmp_path: Path) -> None:
     assert store.records["vid00000001"]["prompt_version"] == PROMPT_VERSION
 
 
-def test_the_database_is_saved_before_the_file(tmp_path: Path) -> None:
-    path = tmp_path / "ex" / "phone-x" / "vid00000001.json"
-    file_was_there: list[bool] = []
-
-    class Watching(FakeStore):
-        def save_video_extraction(self, record: dict[str, Any]) -> None:
-            file_was_there.append(path.exists())
-            super().save_video_extraction(record)
-
-    store = Watching()
-    runner(tmp_path, FakeLLM("gemini"), store=store).run(videos(source()))
-    assert file_was_there == [False]
-    assert store.records["vid00000001"] == saved(tmp_path)
-
-
 def test_a_database_error_stops_the_run_and_keeps_earlier_videos(tmp_path: Path) -> None:
     short = transcript(200)
     run = videos(*(source(f"vid0000000{i}", short) for i in range(1, 4)))
@@ -541,7 +518,6 @@ def test_a_database_error_stops_the_run_and_keeps_earlier_videos(tmp_path: Path)
         runner(tmp_path, main, store=store).run(run)
     assert main.calls == 2  # the third video was never sent
     assert list(store.records) == ["vid00000001"]
-    assert [p.name for p in (tmp_path / "ex" / "phone-x").iterdir()] == ["vid00000001.json"]
 
     store.fail_on = ""
     again = FakeLLM("gemini")
@@ -566,10 +542,9 @@ def test_extract_with_the_real_database(tmp_path: Path, built_db: Engine) -> Non
     summary = runner(tmp_path, FakeLLM("gemini"), store=store).run(run)
     assert (summary.counts["videos_ok"], summary.counts["db_rows_purged"]) == (1, 0)
     (row,) = store.load_extractions("Phone X")
-    copy = saved(tmp_path)
     assert (row["status"], row["sponsor_group"]) == ("ok", "organic")
-    assert (row["combined"], row["pieces"]) == (copy["combined"], copy["pieces"])
-    assert copy["run_file"].endswith("runs/phone-x/2026-12-25T10-00-00Z.json")
+    assert [a["name"] for a in row["combined"]["aspects"]] == ["camera"]
+    assert [p["part"] for p in row["pieces"]] == [1, 2, 3]
 
     again = FakeLLM("gemini")
     summary = runner(tmp_path, again, store=store).run(run)
@@ -581,27 +556,34 @@ def test_limit_and_chosen_videos(tmp_path: Path) -> None:
     short = transcript(200)
     run = videos(*(source(f"vid0000000{i}", short) for i in range(1, 5)))
 
-    summary = runner(tmp_path, FakeLLM("gemini")).run(run, limit=2)
+    store = FakeStore()
+    summary = runner(tmp_path, FakeLLM("gemini"), store=store).run(run, limit=2)
     assert summary.counts["videos_ok"] == 2
-    assert (tmp_path / "ex" / "phone-x" / "vid00000002.json").exists()
-    assert not (tmp_path / "ex" / "phone-x" / "vid00000003.json").exists()
+    assert list(store.records) == ["vid00000001", "vid00000002"]
 
-    summary = runner(tmp_path, FakeLLM("gemini")).run(
+    summary = runner(tmp_path, FakeLLM("gemini"), store=store).run(
         run, video_ids=["vid00000004", "nope0000000", "vid00000004"]
     )
     assert summary.counts["videos_ok"] == 1
     assert summary.counts["not_in_run_file"] == 1
-    assert (tmp_path / "ex" / "phone-x" / "vid00000004.json").exists()
+    assert list(store.records)[2:] == ["vid00000004"]
 
 
 # --- cleaning up -------------------------------------------------------------------
 
 
+def old_file(path: Path, days: int) -> None:
+    """A JSON copy as written before M4."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    created = (NOW - timedelta(days=days)).isoformat()
+    path.write_text(json.dumps({"created_at": created}), encoding="utf-8")
+
+
 def test_purge_deletes_old_broken_and_leftover_files(tmp_path: Path) -> None:
     assert purge_old_extractions(tmp_path / "missing", NOW) == 0
     folder = tmp_path / "phone-x"
-    write_json(folder / "old.json", {"created_at": (NOW - timedelta(days=31)).isoformat()})
-    write_json(folder / "new.json", {"created_at": (NOW - timedelta(days=2)).isoformat()})
+    old_file(folder / "old.json", days=31)
+    old_file(folder / "new.json", days=2)
     (folder / "broken.json").write_text("{", encoding="utf-8")
     (folder / "half.json.tmp").write_text("{}", encoding="utf-8")
     assert purge_old_extractions(tmp_path, NOW) == 3
@@ -610,7 +592,7 @@ def test_purge_deletes_old_broken_and_leftover_files(tmp_path: Path) -> None:
 
 def test_run_purges_old_files_first(tmp_path: Path) -> None:
     old = tmp_path / "ex" / "phone-x" / "gone0000000.json"
-    write_json(old, {"created_at": (NOW - timedelta(days=40)).isoformat()})
+    old_file(old, days=40)
     store = FakeStore(purged={"comments": 4, "extractions": 3})
     summary = runner(tmp_path, FakeLLM("gemini"), store=store).run(videos())
     assert summary.counts["files_purged"] == 1

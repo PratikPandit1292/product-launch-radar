@@ -13,18 +13,16 @@
 Exit codes (the scheduler at M4 relies on them):
     0  the run finished (collect: the run file was written; extract and comments: every
        chosen video was handled, even if some pieces or batches failed: they are listed;
-       topics: the mapping was saved, or was already up to date; totals: the file was saved;
+       topics: the mapping was saved, or was already up to date; totals: the counts were saved;
        report: the report was saved, even if some topic cards failed: they are listed)
     1  the run failed: not enough quota, YouTube refused the request, no connection, an
        unreadable run file, or (extract, comments) every LLM provider ran out before the end,
-       (topics, totals, report) a broken topics file, (topics) no LLM answer could be
-       used, (report) every LLM provider ran out before the last card (the report is saved), or
-       (collect, extract, comments, db) the database cannot be reached, is not up to date
-       or refused the change
+       (topics) no LLM answer could be used, or --move named something that does not exist,
+       (report) every LLM provider ran out before the last card (the report is saved), or
+       the database cannot be reached, is not up to date or refused the change
     2  the command was used wrongly: no API key, an empty product name, (extract,
        comments) no run for the product yet, (topics, totals, report) nothing labelled
-       yet, (report) no topics file yet, or (collect, extract,
-       comments, db) no usable DATABASE_URL
+       yet, (report) no topics yet, or no usable DATABASE_URL
 Error messages are one line and never contain the API key.
 """
 
@@ -32,8 +30,8 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, TextIO, TypeVar
 
@@ -57,7 +55,7 @@ from launch_radar.db import (
     upgrade,
 )
 from launch_radar.db.importer import DEFAULT_DATA_DIR, Importer, ImportResult
-from launch_radar.db.store import Store
+from launch_radar.db.store import NoDatabaseError, OpenStore, Store, open_store
 from launch_radar.extract import (
     MAIN,
     ExtractSummary,
@@ -71,12 +69,14 @@ from launch_radar.extract import (
 from launch_radar.llm import LLMError
 from launch_radar.logging_setup import setup_logging
 from launch_radar.quota import QuotaExceededError, QuotaTracker
-from launch_radar.report import NoTopicsFileError, ReportResult, default_report_builder
+from launch_radar.report import NoTopicsError, ReportResult, default_report_builder
 from launch_radar.topics import (
     OTHER,
     NoTopicNamesError,
     TopicResult,
     default_topic_merger,
+    load_topic_map,
+    move_names,
 )
 from launch_radar.totals import (
     FEW,
@@ -134,29 +134,6 @@ class TopicMerging(Protocol):
     """What the CLI needs from a topic merger, so tests can pass a fake one."""
 
     def run(self, product: str, *, fresh: bool = False) -> TopicResult: ...
-
-
-class NoDatabaseError(DatabaseError):
-    """DATABASE_URL is missing or not an address: a usage error, not a failed run."""
-
-
-@contextmanager
-def open_store(settings: Settings) -> Iterator[Store]:
-    """The database, checked before any quota or LLM call is spent."""
-    if not settings.database_url:
-        raise NoDatabaseError("DATABASE_URL is not set. Add it to .env (see .env.example)")
-    try:
-        engine = connect(settings.database_url)
-    except DatabaseError as exc:
-        raise NoDatabaseError(str(exc)) from None
-    try:
-        require_up_to_date(engine)
-        yield Store(engine)
-    finally:
-        engine.dispose()
-
-
-OpenStore = Callable[[Settings], AbstractContextManager[Store]]
 
 
 def default_collector(settings: Settings, store: Store) -> RunsCollection:
@@ -226,7 +203,18 @@ def build_parser() -> argparse.ArgumentParser:
         "topics", help="merge one product's topic names into 6 to 10 standard topics (LLM)"
     )
     topics.add_argument("product", help='product name, e.g. "iPhone 17"')
-    topics.add_argument(
+    how = topics.add_mutually_exclusive_group()
+    how.add_argument(
+        "--move",
+        nargs=2,
+        dest="moves",
+        metavar=("NAME", "TOPIC"),
+        action="append",
+        default=[],
+        help="put a name under another standard topic, or 'other' (repeatable, no LLM call), "
+        'e.g. --move "battery life" battery',
+    )
+    how.add_argument(
         "--fresh",
         action="store_true",
         help="group every name from scratch instead of keeping the saved topics",
@@ -289,7 +277,6 @@ def print_extract_summary(s: ExtractSummary, out: TextIO) -> None:
     c = s.counts
     done = sum(c.get(f"videos_{k}", 0) for k in ("ok", "partial", "failed"))
     print(f"Run file    : {s.run_path}", file=out)
-    print(f"Saved in    : {s.out_dir}", file=out)
     print(f"Took        : {s.seconds:.0f} s", file=out)
     print(
         f"Videos      : {done} extracted (ok {c.get('videos_ok', 0)}, "
@@ -332,10 +319,10 @@ def main(
     make_comment_runner: Callable[
         [Settings, Callable[[str], None], Store], CommentRunning
     ] = default_comment_runner,
-    make_topic_merger: Callable[[Settings], TopicMerging] = default_topic_merger,
-    count_totals: Callable[[str], Totals] = build_totals,
+    make_topic_merger: Callable[[Settings, Store], TopicMerging] = default_topic_merger,
+    count_totals: Callable[[str, Store], Totals] = build_totals,
     make_report_builder: Callable[
-        [Settings, Callable[[str], None]], ReportBuilding
+        [Settings, Callable[[str], None], Store], ReportBuilding
     ] = default_report_builder,
     open_store: OpenStore = open_store,
 ) -> int:
@@ -358,11 +345,11 @@ def main(
             args, product, settings, make_comment_runner, open_store, runs_dir, out, err
         )
     if args.command == "topics":
-        return run_topics(args, product, settings, make_topic_merger, out, err)
+        return run_topics(args, product, settings, make_topic_merger, open_store, out, err)
     if args.command == "totals":
-        return run_totals(product, count_totals, out, err)
+        return run_totals(product, settings, count_totals, open_store, out, err)
     if args.command == "report":
-        return run_report(product, settings, make_report_builder, out, err)
+        return run_report(product, settings, make_report_builder, open_store, out, err)
     return run_collect(args, product, settings, make_collector, open_store, out, err)
 
 
@@ -529,7 +516,6 @@ def print_comment_summary(s: CommentSummary, out: TextIO) -> None:
     c = s.counts
     done = sum(c.get(f"videos_{k}", 0) for k in ("ok", "partial", "failed"))
     print(f"Run file    : {s.run_path}", file=out)
-    print(f"Saved in    : {s.out_dir}", file=out)
     print(f"Took        : {s.seconds:.0f} s", file=out)
     print(
         f"Prepared    : {c.get('prep_kept', 0)} comments to label "
@@ -596,7 +582,6 @@ def print_topic_result(r: TopicResult, out: TextIO) -> None:
     sent = (
         f"grouped by {r.model}" if r.model else "nothing new, so nothing was sent to the LLM"
     )
-    print(f"Topics file : {r.path}", file=out)
     print(
         f"Names       : {len(r.counts)} different ({mentions} uses), {r.new_names} new, {sent}",
         file=out,
@@ -613,35 +598,82 @@ def print_topic_result(r: TopicResult, out: TextIO) -> None:
         print(f"Note        : {note}", file=out)
 
 
+def _with_store(
+    settings: Settings, open_store: OpenStore, err: TextIO, work: Callable[[Store], int]
+) -> int:
+    """Run `work` with the database open; a database problem is one line and an exit code."""
+    try:
+        with open_store(settings) as store:
+            return work(store)
+    except NoDatabaseError as exc:
+        print(f"Error: {exc}", file=err)
+        return EXIT_USAGE
+    except DatabaseError as exc:
+        print(f"Error: {exc}", file=err)
+        return EXIT_FAILED
+
+
+def _nothing_analysed(product: str, err: TextIO) -> int:
+    print(
+        f"Error: nothing analysed or labelled for {product!r} yet. Run: "
+        f'launch-radar comments "{product}" and/or launch-radar extract "{product}"',
+        file=err,
+    )
+    return EXIT_USAGE
+
+
 def run_topics(
     args: argparse.Namespace,
     product: str,
     settings: Settings,
-    make_merger: Callable[[Settings], TopicMerging],
+    make_merger: Callable[[Settings, Store], TopicMerging],
+    open_store: OpenStore,
     out: TextIO,
     err: TextIO,
 ) -> int:
+    if args.moves:
+        return _with_store(settings, open_store, err,
+                           lambda store: _move_names(product, args.moves, store, out, err))
     if not _llm_keys_ok(settings, err):
         return EXIT_USAGE
+
+    def work(store: Store) -> int:
+        try:
+            result = make_merger(settings, store).run(product, fresh=args.fresh)
+        except NoTopicNamesError:
+            return _nothing_analysed(product, err)
+        except LLMError as exc:
+            print(f"Error: could not group the topics: {exc}", file=err)
+            return EXIT_FAILED
+        except KeyboardInterrupt:
+            print("Stopped. The saved topics were not changed.", file=err)
+            return EXIT_FAILED
+        print_topic_result(result, out)
+        return EXIT_OK
+
+    return _with_store(settings, open_store, err, work)
+
+
+def _no_topics(product: str, err: TextIO) -> int:
+    print(f'Error: no topics yet. Run: launch-radar topics "{product}"', file=err)
+    return EXIT_USAGE
+
+
+def _move_names(
+    product: str, moves: Sequence[Sequence[str]], store: Store, out: TextIO, err: TextIO
+) -> int:
+    topic_map = load_topic_map(store, product)
+    if topic_map is None:
+        return _no_topics(product, err)
     try:
-        result = make_merger(settings).run(product, fresh=args.fresh)
-    except NoTopicNamesError:
-        print(
-            f"Error: nothing labelled for {product!r} yet. Run: "
-            f'launch-radar extract "{product}" and/or launch-radar comments "{product}"',
-            file=err,
-        )
-        return EXIT_USAGE
-    except LLMError as exc:
-        print(f"Error: could not group the topics: {exc}", file=err)
-        return EXIT_FAILED
+        topic_map, notes = move_names(topic_map, moves, datetime.now(UTC))
     except ValueError as exc:
-        print(f"Error: {exc}", file=err)
+        print(f"Error: {exc}. Nothing was changed.", file=err)
         return EXIT_FAILED
-    except KeyboardInterrupt:
-        print("Stopped. The saved topics file was not changed.", file=err)
-        return EXIT_FAILED
-    print_topic_result(result, out)
+    store.save_topic_map(topic_map.to_record())
+    for note in notes:
+        print(f"Topics      : {note}", file=out)
+    print(f'Next        : launch-radar report "{product}" uses the new topics', file=out)
     return EXIT_OK
 
 
@@ -661,7 +693,6 @@ def _three(part: Split) -> str:
 
 def print_totals(t: Totals, out: TextIO) -> None:
     based, rows, overall = t.record["based_on"], t.aspect_rows, t.overall_rows
-    print(f"Totals file : {t.path}", file=out)
     print(
         f"Based on    : {based['comments']} comments under {based['videos_with_comments']} "
         f"videos, {based['videos']} video reviews",
@@ -723,22 +754,22 @@ def print_totals(t: Totals, out: TextIO) -> None:
 
 
 def run_totals(
-    product: str, count_totals: Callable[[str], Totals], out: TextIO, err: TextIO
+    product: str,
+    settings: Settings,
+    count_totals: Callable[[str, Store], Totals],
+    open_store: OpenStore,
+    out: TextIO,
+    err: TextIO,
 ) -> int:
-    try:
-        totals = count_totals(product)
-    except NothingToCountError:
-        print(
-            f"Error: nothing analysed or labelled for {product!r} yet. Run: "
-            f'launch-radar comments "{product}" and/or launch-radar extract "{product}"',
-            file=err,
-        )
-        return EXIT_USAGE
-    except ValueError as exc:
-        print(f"Error: {exc}", file=err)
-        return EXIT_FAILED
-    print_totals(totals, out)
-    return EXIT_OK
+    def work(store: Store) -> int:
+        try:
+            totals = count_totals(product, store)
+        except NothingToCountError:
+            return _nothing_analysed(product, err)
+        print_totals(totals, out)
+        return EXIT_OK
+
+    return _with_store(settings, open_store, err, work)
 
 
 def print_report_result(r: ReportResult, out: TextIO) -> None:
@@ -757,7 +788,8 @@ def print_report_result(r: ReportResult, out: TextIO) -> None:
 def run_report(
     product: str,
     settings: Settings,
-    make_builder: Callable[[Settings, Callable[[str], None]], ReportBuilding],
+    make_builder: Callable[[Settings, Callable[[str], None], Store], ReportBuilding],
+    open_store: OpenStore,
     out: TextIO,
     err: TextIO,
 ) -> int:
@@ -767,30 +799,25 @@ def run_report(
     def progress(line: str) -> None:
         print(line, file=out, flush=True)
 
-    try:
-        result = make_builder(settings, progress).run(product)
-    except NothingToCountError:
-        print(
-            f"Error: nothing analysed or labelled for {product!r} yet. Run: "
-            f'launch-radar comments "{product}" and/or launch-radar extract "{product}"',
-            file=err,
-        )
-        return EXIT_USAGE
-    except NoTopicsFileError:
-        print(f'Error: no topics yet. Run: launch-radar topics "{product}"', file=err)
-        return EXIT_USAGE
-    except ValueError as exc:
-        print(f"Error: {exc}", file=err)
-        return EXIT_FAILED
-    except KeyboardInterrupt:
-        print("Stopped. Finished cards are not saved until the report is written.", file=err)
-        return EXIT_FAILED
-    print_report_result(result, out)
-    if result.stopped:
-        print(f"Error: stopped early, every LLM provider is out: {result.stopped}", file=err)
-        print("The report is saved without those cards; run again later.", file=err)
-        return EXIT_FAILED
-    return EXIT_OK
+    def work(store: Store) -> int:
+        try:
+            result = make_builder(settings, progress, store).run(product)
+        except NothingToCountError:
+            return _nothing_analysed(product, err)
+        except NoTopicsError:
+            return _no_topics(product, err)
+        except KeyboardInterrupt:
+            print("Stopped. Finished cards are not saved until the report is written.", file=err)
+            return EXIT_FAILED
+        print_report_result(result, out)
+        if result.stopped:
+            print(
+                f"Error: stopped early, every LLM provider is out: {result.stopped}", file=err)
+            print("The report is saved without those cards; run again later.", file=err)
+            return EXIT_FAILED
+        return EXIT_OK
+
+    return _with_store(settings, open_store, err, work)
 
 
 def print_db_status(s: DatabaseStatus, out: TextIO) -> None:

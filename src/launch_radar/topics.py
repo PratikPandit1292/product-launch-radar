@@ -5,15 +5,16 @@ so before anything can be counted or summarised, names that mean the same thing 
 standard name. This is ADR-0006's second pass:
 
 1. `collect_names()` counts every topic name in the product's saved extractions: video
-   aspects (`<video_id>.json`) and comment topics (`<video_id>.comments.json`).
+   aspects and comment topics.
 2. The LLM gets only the names and their counts (never comment text or titles) and groups
    them into 6 to 10 standard topics, plus "other" for vague names (prompt t1).
 3. `check_grouping()` checks the answer in code. Small slips are fixed and noted (a
    forgotten name goes to "other", an invented one is dropped, a name in two topics keeps
    the first); real problems (wrong number of topics, many names forgotten) are sent back
    to the LLM with `llm.ask_until_valid()`.
-4. The mapping is saved in `data/topics/<product>.json`, a readable file that can be fixed
-   by hand. Extraction files are never rewritten: the mapping is applied when data is read.
+4. The mapping is saved in the database (`topic_map`, ADR-0003). A wrong grouping is fixed
+   with `launch-radar topics "iPhone 17" --move NAME TOPIC` (`move_names()`). Extractions are
+   never rewritten: the mapping is applied when data is read.
 
 Stable names (so weekly trends do not break): a later run sends only the names the saved
 mapping does not know yet, and the LLM must fit them into the existing topics. `fresh=True`
@@ -24,30 +25,24 @@ The mapping holds only English topic names, never YouTube text, so it is not pur
 
 from __future__ import annotations
 
-import json
-import logging
 import random
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from launch_radar import prompts
-from launch_radar.collector import slugify
 from launch_radar.config import Settings
 from launch_radar.extract import (
     COMMENT_BACKUP,
-    DEFAULT_EXTRACTIONS_DIR,
     MAIN,
     ProviderChoice,
     available_providers,
     make_client,
-    write_json,
 )
 from launch_radar.extraction import MAX_ASPECT_NAME_CHARS, ExtractionFormatError, parse_json_form
 from launch_radar.llm import (
@@ -59,16 +54,12 @@ from launch_radar.llm import (
     ask_until_valid,
 )
 
-logger = logging.getLogger(__name__)
-
-DEFAULT_TOPICS_DIR = Path("data/topics")
 TOPICS_SCHEMA_VERSION = 1
 OTHER = "other"  # reserved: vague names that fit no standard topic
 MIN_TOPICS = 6  # FR-15
 MAX_TOPICS = 10
 SMALL_DATA_NAMES = 10  # with fewer different names, fewer than MIN_TOPICS are allowed
 MAX_LISTED = 30  # names quoted in one problem line sent back to the LLM
-COMMENTS_SUFFIX = ".comments.json"
 # One call per product, so the main provider may think hard: in real tests "high" kept
 # common buying reasons (mileage, build quality) as their own topics and forgot no names,
 # where "low" often did not. Groq answered empty with its default thinking, so it thinks
@@ -85,34 +76,25 @@ def norm(name: str) -> str:
 # --- 1. counting the names ---------------------------------------------------------
 
 
-def _names_in(path: Path) -> list[str]:
-    record = json.loads(path.read_text(encoding="utf-8"))
-    if path.name.endswith(COMMENTS_SUFFIX):
+def _names_in(record: dict[str, Any]) -> list[str]:
+    if record["source_type"] == "comments":
         return [
             str(aspect["name"])
             for row in record["comments"]
-            if row.get("status") == "ok"
-            for aspect in row.get("aspects") or []
+            if row["status"] == "ok"
+            for aspect in row["aspects"]
         ]
-    if record.get("status") not in ("ok", "partial"):
+    if record["status"] not in ("ok", "partial"):
         return []
-    return [str(aspect["name"]) for aspect in (record.get("combined") or {}).get("aspects", [])]
+    return [str(aspect["name"]) for aspect in record["combined"]["aspects"]]
 
 
-def collect_names(product: str, extractions_dir: Path = DEFAULT_EXTRACTIONS_DIR) -> Counter[str]:
-    """How often each topic name was used in the product's saved videos and comments.
-    Failed videos and comments are left out; an unreadable file is logged and skipped."""
+def collect_names(extractions: Iterable[dict[str, Any]]) -> Counter[str]:
+    """How often each topic name was used in a product's saved videos and comments
+    (`Store.load_extractions`). Failed videos and comments are left out."""
     counts: Counter[str] = Counter()
-    folder = extractions_dir / slugify(product)
-    if not folder.is_dir():
-        return counts
-    for path in sorted(folder.glob("*.json")):
-        try:
-            names = _names_in(path)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            logger.warning("%s: skipped, not a readable extraction file (%s)", path, exc)
-            continue
-        counts.update(n for n in (norm(name) for name in names) if n)
+    for record in extractions:
+        counts.update(n for n in (norm(name) for name in _names_in(record)) if n)
     return counts
 
 
@@ -304,7 +286,7 @@ class TopicMap:
 
 
 def topic_map_from_record(record: dict[str, Any]) -> TopicMap:
-    """Read a saved (perhaps hand-edited) mapping. Raises `ValueError` if it is broken."""
+    """Read a saved mapping. Raises `ValueError` if it is broken."""
     try:
         topics: dict[str, list[str]] = {}
         for item in record["topics"]:
@@ -331,17 +313,41 @@ def topic_map_from_record(record: dict[str, Any]) -> TopicMap:
     return result
 
 
-def load_topic_map(path: Path) -> TopicMap | None:
-    """The saved mapping, or None if there is none. Raises `ValueError` if the file is
-    broken, so a hand edit with a mistake is never silently replaced."""
-    if not path.is_file():
-        return None
-    try:
-        return topic_map_from_record(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError) as exc:
-        raise ValueError(
-            f"the topics file {path} is broken ({exc}); fix it, or run again with --fresh"
-        ) from None
+class TopicReader(Protocol):
+    def load_topic_map(self, product: str) -> dict[str, Any] | None: ...
+
+
+def load_topic_map(store: TopicReader, product: str) -> TopicMap | None:
+    """The saved mapping, or None if there is none yet."""
+    record = store.load_topic_map(product)
+    return None if record is None else topic_map_from_record(record)
+
+
+def move_names(
+    topic_map: TopicMap, moves: Iterable[Sequence[str]], now: datetime
+) -> tuple[TopicMap, list[str]]:
+    """Put free-form names under another standard topic (or "other"), as (name, topic) pairs.
+    Returns the new mapping and what changed. Raises `ValueError` if a name or topic does not
+    exist, and then nothing is changed. A topic that loses its last name is removed."""
+    groups = {**{t: list(ms) for t, ms in topic_map.topics.items()}, OTHER: [*topic_map.other]}
+    notes: list[str] = []
+    for raw_name, raw_target in moves:
+        name, target = norm(raw_name), norm(raw_target)
+        source = next((t for t, members in groups.items() if name in members), None)
+        if source is None:
+            raise ValueError(f"{name!r} is not a known topic name of this product")
+        if target not in groups:
+            raise ValueError(f"no standard topic {target!r}; choose from: {', '.join(groups)}")
+        if source == target:
+            notes.append(f"{name!r} is already under {target!r}")
+            continue
+        groups[source].remove(name)
+        groups[target].append(name)
+        notes.append(f"{name!r} moved from {source!r} to {target!r}")
+    other = groups.pop(OTHER)
+    notes += [f"topic {t!r} has no names left, so it is gone" for t, ms in groups.items() if not ms]
+    kept = {t: ms for t, ms in groups.items() if ms}
+    return replace(topic_map, topics=kept, other=other, updated_at=now.isoformat()), notes
 
 
 # --- one provider ----------------------------------------------------------------------
@@ -433,7 +439,6 @@ class NoTopicNamesError(ValueError):
 @dataclass(frozen=True)
 class TopicResult:
     product: str
-    path: Path
     topic_map: TopicMap
     counts: Counter[str]  # times each free-form name was used, right now
     new_names: int  # names the saved mapping did not know (all of them when fresh)
@@ -447,32 +452,37 @@ class TopicResult:
         return totals
 
 
+class TopicStore(TopicReader, Protocol):
+    """The part of `db.store.Store` that merging topics uses."""
+
+    def load_extractions(self, product: str) -> list[dict[str, Any]]: ...
+
+    def save_topic_map(self, record: dict[str, Any]) -> None: ...
+
+
 class TopicMerger:
     def __init__(
         self,
         groupers: Sequence[tuple[str, TopicGrouper]],
         *,
-        extractions_dir: Path = DEFAULT_EXTRACTIONS_DIR,
-        topics_dir: Path = DEFAULT_TOPICS_DIR,
+        store: TopicStore,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._failover = Failover(groupers)
-        self._extractions_dir = extractions_dir
-        self._topics_dir = topics_dir
+        self._store = store
         self._clock = clock
 
     def run(self, product: str, *, fresh: bool = False) -> TopicResult:
-        """Group the product's topic names and save the mapping. Raises `NoTopicNamesError`,
-        `ValueError` (a broken saved file) or an `LLMError` (nothing could be grouped)."""
-        counts = collect_names(product, self._extractions_dir)
+        """Group the product's topic names and save the mapping. Raises `NoTopicNamesError`
+        or an `LLMError` (nothing could be grouped)."""
+        counts = collect_names(self._store.load_extractions(product))
         if not counts:
             raise NoTopicNamesError(f"no labelled topics found for {product!r}")
-        path = self._topics_dir / f"{slugify(product)}.json"
-        existing = None if fresh else load_topic_map(path)
+        existing = None if fresh else load_topic_map(self._store, product)
         known = existing.known() if existing is not None else set()
         new = [(n, c) for n, c in counts.most_common() if n not in known]
         if existing is not None and not new:
-            return TopicResult(product, path, existing, counts, 0, "", [])
+            return TopicResult(product, existing, counts, 0, "", [])
 
         outcome = self._failover.call(
             f"topics {product}",
@@ -496,13 +506,13 @@ class TopicMerger:
                     f"{len(new)} new names against {len(known)} known ones: if the topics no "
                     "longer fit, run again with --fresh"
                 )
-        write_json(path, topic_map.to_record())
-        return TopicResult(product, path, topic_map, counts, len(new), outcome.model, notes)
+        self._store.save_topic_map(topic_map.to_record())
+        return TopicResult(product, topic_map, counts, len(new), outcome.model, notes)
 
 
-def default_topic_merger(settings: Settings) -> TopicMerger:
+def default_topic_merger(settings: Settings, store: TopicStore) -> TopicMerger:
     groupers = [
         (choice.provider, TopicGrouper(make_client(choice, settings)))
         for choice in available_providers(settings, TOPIC_PROVIDERS)
     ]
-    return TopicMerger(groupers)
+    return TopicMerger(groupers, store=store)

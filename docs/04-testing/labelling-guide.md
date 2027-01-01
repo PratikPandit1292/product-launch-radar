@@ -114,7 +114,7 @@ were labelled **feature by feature** instead (the sheet's topic columns were not
 3. Video 1 was labelled by the project owner alone. Videos 2–10 were drafted by Claude in the
    same style from the transcripts, then read and corrected by the owner. A draft not yet
    checked is marked `claude, awaiting human check` and cannot be saved.
-4. Each feature gets one standard topic of its product (`data/topics/<product>.json`). The
+4. Each feature gets one standard topic of its product (listed by `launch-radar topics "<product>"`). The
    topics are put on by a person, not by the LLM, because the LLM's work is what is tested.
    Vague items (waiting period, box contents) go to `other`, which is not scored.
 5. `python -m launch_radar.videoscore save` checks the draft

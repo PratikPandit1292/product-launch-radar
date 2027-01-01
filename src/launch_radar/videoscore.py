@@ -6,7 +6,7 @@ Two steps, both free (no LLM call):
 
 The answer key is feature-level: for each of the 10 comparison videos, every feature the
 reviewer judged ("city mileage", "no ventilated seats"), in our own words, with a standard
-topic (from the product's topics file, FR-15) and a sentiment. `save` reads the hand-checked
+topic (from the product's topic mapping, FR-15) and a sentiment. `save` reads the hand-checked
 draft (`data/eval/labelling/video_labels_draft.json`) and writes:
 - `eval/labels/video_aspects.csv`: video_id, product, aspect, topic, sentiment
 - `eval/labels/videos.csv`: video_id, product, language, overall, and topic_1..3 = the three
@@ -14,10 +14,10 @@ draft (`data/eval/labelling/video_labels_draft.json`) and writes:
 Both hold our own short wording only, never YouTube text, so they are committed.
 
 Scoring compares, per video, two sets of (topic, sentiment) "opinions": the answer key's,
-and the saved extraction's (`data/extractions/<product>/<video_id>.json`, each aspect name
-mapped through the topics file). Words never have to match, only topics. Topic `other` is
-left out on both sides (it holds vague names like "overall" and "video"); a name the topics
-file does not know counts as `unmapped`, which never matches.
+and the extraction's saved in the database (ADR-0003), each aspect name mapped through the
+product's topic mapping. Words never have to match, only topics. Topic `other` is
+left out on both sides (it holds vague names like "overall" and "video"); a name the
+mapping does not know counts as `unmapped`, which never matches.
 
 Written to data/eval/videoscore-<UTC time>/:
 - report.md: numbers and video IDs only, safe to copy into docs/.
@@ -25,7 +25,7 @@ Written to data/eval/videoscore-<UTC time>/:
 data/ is gitignored, and these folders are deleted after 30 days (NFR-07).
 
 Exit codes: 0 done; 2 used wrongly (no draft or answer key, unchecked or broken labels, no
-extraction for any answer-key video).
+extraction for any answer-key video, or no usable database).
 """
 
 from __future__ import annotations
@@ -39,19 +39,20 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
-from launch_radar.collector import slugify
 from launch_radar.compare import DEFAULT_EVAL_DIR, FOLDER_TIME_FORMAT, purge_old_evals
+from launch_radar.config import Settings
+from launch_radar.db import DatabaseError
+from launch_radar.db.store import OpenStore, open_store
 from launch_radar.evaluate import wilson
-from launch_radar.extract import DEFAULT_EXTRACTIONS_DIR
 from launch_radar.goldset import (
     DEFAULT_LABELS_DIR,
     DEFAULT_SHEETS_DIR,
     VIDEO_LABEL_COLUMNS,
     write_csv,
 )
-from launch_radar.topics import DEFAULT_TOPICS_DIR, OTHER, TopicMap, load_topic_map, norm
+from launch_radar.topics import OTHER, TopicMap, TopicReader, load_topic_map, norm
 from launch_radar.totals import UNMAPPED
 
 DEFAULT_DRAFT = DEFAULT_SHEETS_DIR / "video_labels_draft.json"
@@ -97,8 +98,26 @@ class SaveResult:
     problems: list[str]
 
 
-def extraction_path(extractions_dir: Path, product: str, video_id: str) -> Path:
-    return extractions_dir / slugify(product) / f"{video_id}.json"
+class ScoreStore(TopicReader, Protocol):
+    """The part of `db.store.Store` that scoring uses."""
+
+    def load_extractions(self, product: str) -> list[dict[str, Any]]: ...
+
+
+class VideoRecords:
+    """The saved video extractions, loaded once per product."""
+
+    def __init__(self, store: ScoreStore) -> None:
+        self._store = store
+        self._products: dict[str, dict[str, dict[str, Any]]] = {}
+
+    def get(self, product: str, video_id: str) -> dict[str, Any] | None:
+        if product not in self._products:
+            self._products[product] = {
+                str(r["video_id"]): r for r in self._store.load_extractions(product)
+                if r["source_type"] == "video"
+            }
+        return self._products[product].get(video_id)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -122,13 +141,14 @@ def top_topics(aspects: Iterable[GoldAspect], k: int = 3) -> list[str]:
 
 
 def read_draft(
-    draft: dict[str, Any], extractions_dir: Path
+    draft: dict[str, Any], store: ScoreStore
 ) -> tuple[list[GoldVideo], list[GoldAspect], list[str]]:
     """Check the draft labels. Every video must be checked by a person, every feature needs
-    a topic and a sentiment, and the language comes from the video's extraction file."""
+    a topic and a sentiment, and the language comes from the video's extraction."""
     videos: list[GoldVideo] = []
     aspects: list[GoldAspect] = []
     problems: list[str] = []
+    records = VideoRecords(store)
     entries = draft.get("videos")
     if not isinstance(entries, dict) or not entries:
         return [], [], ["the draft has no videos"]
@@ -142,7 +162,7 @@ def read_draft(
             problems.append(f"{where}: no product")
         if overall not in SENTIMENTS:
             problems.append(f"{where}: '{overall}' is not an overall label")
-        record = _read_json(extraction_path(extractions_dir, product, video_id))
+        record = records.get(product, video_id)
         language = str(record.get("language", "")) if record else ""
         if not language:
             problems.append(f"{where}: no extraction to read the language from")
@@ -166,13 +186,12 @@ def read_draft(
     return videos, aspects, problems
 
 
-def save(draft_path: Path, labels_dir: Path,
-         extractions_dir: Path = DEFAULT_EXTRACTIONS_DIR) -> SaveResult:
+def save(draft_path: Path, labels_dir: Path, store: ScoreStore) -> SaveResult:
     """Write the answer key if the whole draft is valid; otherwise write nothing."""
     draft = _read_json(draft_path)
     if draft is None:
         raise UsageError(f"no readable draft labels at {draft_path}")
-    videos, aspects, problems = read_draft(draft, extractions_dir)
+    videos, aspects, problems = read_draft(draft, store)
     if not problems:
         by_video: dict[str, list[GoldAspect]] = defaultdict(list)
         for a in aspects:
@@ -356,34 +375,29 @@ def summarise(scores: Sequence[VideoScore]) -> Summary:
 def score_all(
     videos: Sequence[GoldVideo],
     aspects: Sequence[GoldAspect],
-    extractions_dir: Path,
-    topics_dir: Path,
+    store: ScoreStore,
 ) -> tuple[list[VideoScore], list[tuple[GoldVideo, str]]]:
     """Scores for every answer-key video with a usable extraction, and the others with why."""
     by_video: dict[str, list[GoldAspect]] = defaultdict(list)
     for a in aspects:
         by_video[a.video_id].append(a)
+    records = VideoRecords(store)
     maps: dict[str, TopicMap | None] = {}
     scores: list[VideoScore] = []
     skipped: list[tuple[GoldVideo, str]] = []
     for video in videos:
-        record = _read_json(extraction_path(extractions_dir, video.product, video.video_id))
+        record = records.get(video.product, video.video_id)
         if record is None:
-            skipped.append((video, "no extraction file"))
+            skipped.append((video, "no extraction saved"))
             continue
         if record.get("status") not in SCORED_STATUSES:
             skipped.append((video, f"extraction status {record.get('status')!r}"))
             continue
         if video.product not in maps:
-            try:
-                maps[video.product] = load_topic_map(
-                    topics_dir / f"{slugify(video.product)}.json"
-                )
-            except ValueError as exc:
-                raise UsageError(str(exc)) from None
+            maps[video.product] = load_topic_map(store, video.product)
         topic_map = maps[video.product]
         if topic_map is None:
-            raise UsageError(f"no topics file for {video.product}. Run: launch-radar topics "
+            raise UsageError(f"no topics for {video.product}. Run: launch-radar topics "
                              f"\"{video.product}\"")
         scores.append(score_video(video, by_video[video.video_id], load_ai(record, topic_map)))
     return scores, skipped
@@ -424,7 +438,7 @@ def render_report(
         "An *opinion* is one (standard topic, sentiment) pair per video, e.g. mileage "
         "negative. Words never have to match, only topics. The `other` topic is left out "
         f"on both sides ({other} answer-key features were `other`); "
-        f"{unmapped} LLM aspect name(s) were not in the topics file (`unmapped`).",
+        f"{unmapped} LLM aspect name(s) had no standard topic (`unmapped`).",
         "Percentages show the 95% range (Wilson) in brackets: 10 videos are a small sample.",
         "",
         "| Group | Videos | Overall label | Topics found | Topics right | "
@@ -515,9 +529,9 @@ def main(
     *,
     draft: Path = DEFAULT_DRAFT,
     labels_dir: Path = DEFAULT_LABELS_DIR,
-    extractions_dir: Path = DEFAULT_EXTRACTIONS_DIR,
-    topics_dir: Path = DEFAULT_TOPICS_DIR,
     eval_dir: Path = DEFAULT_EVAL_DIR,
+    load_settings: Callable[[], Settings] = Settings.from_env,
+    open_store: OpenStore = open_store,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     out: Callable[[str], None] = print,
 ) -> int:
@@ -530,7 +544,8 @@ def main(
     args = parser.parse_args(argv)
     try:
         if args.command == "save":
-            result = save(draft, labels_dir, extractions_dir)
+            with open_store(load_settings()) as store:
+                result = save(draft, labels_dir, store)
             for problem in result.problems:
                 out(f"Problem: {problem}")
             if result.problems:
@@ -539,8 +554,9 @@ def main(
             out(f"Saved {result.videos} videos and {result.aspects} features to {labels_dir}")
             return 0
         videos, aspects = load_gold(labels_dir)
-        scores, skipped = score_all(videos, aspects, extractions_dir, topics_dir)
-    except UsageError as exc:
+        with open_store(load_settings()) as store:
+            scores, skipped = score_all(videos, aspects, store)
+    except (UsageError, DatabaseError) as exc:
         out(f"Error: {exc}")
         return 2
     for video, why in skipped:

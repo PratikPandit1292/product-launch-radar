@@ -6,7 +6,7 @@
 
 The address comes from `DATABASE_URL` in `.env`. It holds a password, so every address that is
 printed goes through `safe_url()`, and errors never repeat the driver's own message.
-The other commands move to the database one by one in M4 step 2 (`db/store.py`).
+The other commands read and save through `db/store.py`.
 """
 
 from __future__ import annotations

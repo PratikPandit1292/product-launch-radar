@@ -14,14 +14,14 @@ LLM writes words, code writes numbers and quotes.
   quotes) and returns a short summary plus dislikes, likes and requests, each point
   listing the sources that say it. `check_points()` drops cited IDs that do not exist and
   points left with none. "N comments" under a point is counted by code from its citations,
-  and the quotes shown are copied from the files, so a quote can never be made up.
-- Each card is saved with a fingerprint of the exact sources sent: an unchanged topic is
-  never sent again. One failed card is reported as "not available" and never stops the
-  report (NFR-04).
+  and the quotes shown are copied from the database, so a quote can never be made up.
+- Each card is saved in the database (`topic_cards`) with a fingerprint of the exact
+  sources sent: an unchanged topic is never sent again. One failed card is reported as
+  "not available" and never stops the report (NFR-04).
 
 The report is Markdown in `data/reports/<product>/<date>.md`. It holds YouTube text
 (quotes), so it stays in the git-ignored `data/` folder and is purged after 30 days like
-the other files (NFR-07).
+the rest (NFR-07).
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -46,12 +46,10 @@ from launch_radar.collector import slugify
 from launch_radar.config import Settings
 from launch_radar.extract import (
     COMMENT_BACKUP,
-    DEFAULT_EXTRACTIONS_DIR,
     MAIN,
     ProviderChoice,
     available_providers,
     make_client,
-    write_json,
 )
 from launch_radar.extraction import ExtractionFormatError, parse_json_form
 from launch_radar.llm import (
@@ -65,19 +63,17 @@ from launch_radar.llm import (
     ask_until_valid,
 )
 from launch_radar.topics import (
-    COMMENTS_SUFFIX,
-    DEFAULT_TOPICS_DIR,
     OTHER,
     TopicMap,
     load_topic_map,
     norm,
 )
 from launch_radar.totals import (
-    DEFAULT_TOTALS_DIR,
     FEW,
     UNMAPPED,
     Split,
     Totals,
+    TotalsStore,
     build_totals,
     split,
 )
@@ -85,8 +81,6 @@ from launch_radar.totals import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_REPORTS_DIR = Path("data/reports")
-CARDS_FILE = "cards.json"
-CARDS_SCHEMA_VERSION = 1
 MAX_COMMENTS = 120  # comments sent per topic
 MIN_PER_SENTIMENT = 20  # each sentiment's share of the sample, when it has that many
 MAX_REVIEWER_QUOTES = 20
@@ -159,7 +153,6 @@ class RedFlagItem:
 class Evidence:
     by_topic: dict[str, list[Source]]
     red_flags: list[RedFlagItem]
-    skipped_files: int = 0
 
 
 def _comment_sources(record: dict[str, Any], topic_map: TopicMap) -> tuple[
@@ -169,9 +162,9 @@ def _comment_sources(record: dict[str, Any], topic_map: TopicMap) -> tuple[
     found: list[tuple[str, Source]] = []
     flags: list[RedFlagItem] = []
     for row in record["comments"]:
-        if row.get("status") != "ok":
-            continue
         text = str(row["text"])
+        if row.get("status") != "ok" or not text:  # no text: purged after 30 days (NFR-07)
+            continue
         likes = int(row.get("like_count") or 0)
         topics: dict[str, str] = {}
         for aspect in row.get("aspects") or []:
@@ -208,33 +201,22 @@ def _video_sources(record: dict[str, Any], topic_map: TopicMap) -> tuple[
     return found, flags
 
 
-def load_evidence(
-    product: str, topic_map: TopicMap, extractions_dir: Path = DEFAULT_EXTRACTIONS_DIR
-) -> Evidence:
-    """Every comment and reviewer quote per standard topic ("other" and names the topics
-    file does not know are left out), plus the red flags. Unreadable files are skipped."""
+def load_evidence(extractions: Iterable[dict[str, Any]], topic_map: TopicMap) -> Evidence:
+    """Every comment and reviewer quote per standard topic ("other" and names without a
+    standard topic are left out), plus the red flags, from `Store.load_extractions`."""
     by_topic: dict[str, list[Source]] = {}
     seen: set[tuple[str, Kind, str, str]] = set()
     red_flags: list[RedFlagItem] = []
-    skipped = 0
-    folder = extractions_dir / slugify(product)
-    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-            reader = _comment_sources if path.name.endswith(COMMENTS_SUFFIX) else _video_sources
-            found, flags = reader(record, topic_map)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            logger.warning("%s: skipped, not a readable extraction file (%s)", path,
-                           type(exc).__name__)
-            skipped += 1
-            continue
+    for record in extractions:
+        reader = _comment_sources if record["source_type"] == "comments" else _video_sources
+        found, flags = reader(record, topic_map)
         for topic, source in found:
             key = (topic, source.kind, source.item_id, source.text)
             if key not in seen:  # the same quote twice in one video counts once
                 seen.add(key)
                 by_topic.setdefault(topic, []).append(source)
         red_flags.extend(flags)
-    return Evidence(by_topic, red_flags, skipped)
+    return Evidence(by_topic, red_flags)
 
 
 # --- choosing what to send ---------------------------------------------------------------
@@ -450,6 +432,16 @@ def check_points(answer: CardAnswer, sample: Sequence[tuple[str, Source]]) -> Ch
     )
 
 
+class ReportStore(TotalsStore, Protocol):
+    """The part of `db.store.Store` that the report uses."""
+
+    def load_cards(self, product: str) -> list[dict[str, Any]]: ...
+
+    def save_cards(self, product: str, cards: Iterable[dict[str, Any]]) -> None: ...
+
+    def purge(self, now: datetime) -> dict[str, int]: ...
+
+
 # --- a saved card ----------------------------------------------------------------------------
 
 
@@ -497,17 +489,9 @@ class Card:
                     str(record["fingerprint"]), str(record["created_at"]))
 
 
-def load_cards(path: Path) -> dict[str, Card]:
-    """Saved cards by topic; an unreadable file only means every card is written again."""
-    if not path.is_file():
-        return {}
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-        return {c["topic"]: Card.from_record(c) for c in record["cards"]}
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        logger.warning("%s: not readable (%s); every card is written again", path,
-                       type(exc).__name__)
-        return {}
+def load_cards(store: ReportStore, product: str) -> dict[str, Card]:
+    """Saved cards by topic."""
+    return {c["topic"]: Card.from_record(c) for c in store.load_cards(product)}
 
 
 # --- one provider ------------------------------------------------------------------------------
@@ -791,7 +775,7 @@ def render_report(
 # --- one run -------------------------------------------------------------------------------------
 
 
-class NoTopicsFileError(ValueError):
+class NoTopicsError(ValueError):
     """`launch-radar topics` has not been run for this product yet."""
 
 
@@ -824,35 +808,30 @@ class ReportBuilder:
         self,
         writers: Sequence[tuple[str, CardWriter]],
         *,
-        extractions_dir: Path = DEFAULT_EXTRACTIONS_DIR,
-        topics_dir: Path = DEFAULT_TOPICS_DIR,
-        totals_dir: Path = DEFAULT_TOTALS_DIR,
+        store: ReportStore,
         reports_dir: Path = DEFAULT_REPORTS_DIR,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         progress: Callable[[str], None] = lambda line: None,
     ) -> None:
         self._failover = Failover(writers)
-        self._extractions_dir = extractions_dir
-        self._topics_dir = topics_dir
-        self._totals_dir = totals_dir
+        self._store = store
         self._reports_dir = reports_dir
         self._clock = clock
         self._progress = progress
 
     def run(self, product: str) -> ReportResult:
         """Refresh the totals, write or reuse each topic card, and save the report.
-        Raises `totals.NothingToCountError`, `NoTopicsFileError` or `ValueError`."""
+        Raises `totals.NothingToCountError` or `NoTopicsError`."""
         now = self._clock()
         folder = self._reports_dir / slugify(product)
         purge_old_reports(folder, now)
-        totals = build_totals(product, extractions_dir=self._extractions_dir,
-                              topics_dir=self._topics_dir, totals_dir=self._totals_dir,
-                              clock=self._clock)
-        topic_map = load_topic_map(self._topics_dir / f"{slugify(product)}.json")
+        self._store.purge(now)
+        totals = build_totals(product, self._store, clock=self._clock)
+        topic_map = load_topic_map(self._store, product)
         if topic_map is None:
-            raise NoTopicsFileError(f"no topics file for {product!r} yet")
-        evidence = load_evidence(product, topic_map, self._extractions_dir)
-        saved = load_cards(folder / CARDS_FILE)
+            raise NoTopicsError(f"no topics for {product!r} yet")
+        evidence = load_evidence(self._store.load_extractions(product), topic_map)
+        saved = load_cards(self._store, product)
 
         cards: dict[str, Card] = {}
         new: list[str] = []
@@ -904,10 +883,7 @@ class ReportBuilder:
             new.append(topic)
             self._progress(f"{label}: new card ({outcome.model})")
 
-        write_json(folder / CARDS_FILE, {
-            "schema": CARDS_SCHEMA_VERSION, "product": product, "created_at": now.isoformat(),
-            "cards": [cards[t].to_record() for t in topics if t in cards],
-        })
+        self._store.save_cards(product, [cards[t].to_record() for t in topics if t in cards])
         path = folder / f"{now.date().isoformat()}.md"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
@@ -916,16 +892,14 @@ class ReportBuilder:
         )
         notes = list(totals.notes)
         notes += [f"{t}: {n}" for t in topics if t in cards for n in cards[t].checked.notes]
-        if evidence.skipped_files:
-            notes.append(f"{evidence.skipped_files} unreadable files were skipped (see the log)")
         return ReportResult(product, path, new, reused, failed, stopped, notes)
 
 
 def default_report_builder(
-    settings: Settings, progress: Callable[[str], None]
+    settings: Settings, progress: Callable[[str], None], store: ReportStore
 ) -> ReportBuilder:
     writers = [
         (choice.provider, CardWriter(make_client(choice, settings)))
         for choice in available_providers(settings, REPORT_PROVIDERS)
     ]
-    return ReportBuilder(writers, progress=progress)
+    return ReportBuilder(writers, store=store, progress=progress)

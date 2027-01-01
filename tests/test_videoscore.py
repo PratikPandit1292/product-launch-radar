@@ -1,12 +1,17 @@
 import csv
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from launch_radar.config import Settings
+from launch_radar.db import DatabaseError
 from launch_radar.goldset import VIDEO_LABEL_COLUMNS
+from launch_radar.topics import load_topic_map
 from launch_radar.videoscore import (
     ASPECT_COLUMNS,
     AIAspect,
@@ -27,36 +32,21 @@ from launch_radar.videoscore import (
     summarise,
     top_topics,
 )
+from memory_store import MemoryStore
 
 PHONE = "Phone X"
 NOW = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
 QUOTE = "the battery easily lasts a full day of heavy use"
 
 
-def write_extraction(folder: Path, video_id: str, aspects: list[dict[str, str]], *,
-                     product: str = PHONE, language: str = "en", status: str = "ok",
-                     overall: str = "positive") -> None:
-    path = folder / "phone-x" / f"{video_id}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    record = {
-        "video_id": video_id, "product": product, "language": language, "status": status,
-        "prompt_version": "v2",
-        "combined": {"overall_sentiment": overall, "aspects": aspects, "claims": [],
-                     "red_flags": []},
-    }
-    path.write_text(json.dumps(record), encoding="utf-8")
-
-
-def write_topics(folder: Path) -> None:
-    folder.mkdir(parents=True, exist_ok=True)
-    record = {
+def add_topics(store: MemoryStore) -> None:
+    store.save_topic_map({
         "product": PHONE, "created_at": "2026-12-30T00:00:00Z",
         "topics": [{"name": "battery", "members": ["battery", "battery life"]},
                    {"name": "camera", "members": ["camera", "selfie camera"]},
                    {"name": "price", "members": ["price"]}],
         "other": ["overall"],
-    }
-    (folder / "phone-x.json").write_text(json.dumps(record), encoding="utf-8")
+    })
 
 
 def aspect(name: str, sentiment: str, evidence: str = QUOTE) -> dict[str, str]:
@@ -99,15 +89,17 @@ def test_top_topics_counts_features_skips_other_and_breaks_ties_by_order() -> No
     assert top_topics(aspects) == ["battery", "camera", ""]
 
 
-def test_read_draft_checks_every_field(tmp_path: Path) -> None:
-    write_extraction(tmp_path, "v1", [])
+def test_read_draft_checks_every_field() -> None:
+    store = MemoryStore()
+    store.add_video(PHONE, "v1", [])
+    store.add_comments(PHONE, "v2", [])  # its comments alone do not give a language
     draft = {"videos": {
         "v1": draft_entry(1),
         "v2": draft_entry(2, labelled_by="claude, awaiting human check", aspects=[
             {"words": "x" * 81, "topic": "", "sentiment": "great"},
         ]),
     }}
-    videos, aspects, problems = read_draft(draft, tmp_path)
+    videos, aspects, problems = read_draft(draft, store)
     assert [v.language for v in videos] == ["en", ""]
     assert aspects[1].topic == "camera"  # tidied
     assert problems == [
@@ -117,16 +109,16 @@ def test_read_draft_checks_every_field(tmp_path: Path) -> None:
         f"video 2 (v2) feature 1 ({'x' * 81}): no topic",
         f"video 2 (v2) feature 1 ({'x' * 81}): 'great' is not a label",
     ]
-    assert read_draft({"videos": {}}, tmp_path)[2] == ["the draft has no videos"]
+    assert read_draft({"videos": {}}, store)[2] == ["the draft has no videos"]
 
 
 def test_save_writes_ids_and_our_words_only(tmp_path: Path) -> None:
-    extractions, labels = tmp_path / "ex", tmp_path / "labels"
-    write_extraction(extractions, "v1", [aspect("battery", "positive")], language="hi")
+    store, labels = MemoryStore(), tmp_path / "labels"
+    store.add_video(PHONE, "v1", [aspect("battery", "positive")], language="hi")
     draft = tmp_path / "draft.json"
     draft.write_text(json.dumps({"videos": {"v1": draft_entry(1)}}), encoding="utf-8")
 
-    result = save(draft, labels, extractions)
+    result = save(draft, labels, store)
 
     assert (result.videos, result.aspects, result.problems) == (1, 4, [])
     with (labels / "videos.csv").open(encoding="utf-8") as handle:
@@ -143,15 +135,16 @@ def test_save_writes_ids_and_our_words_only(tmp_path: Path) -> None:
 
 
 def test_save_writes_nothing_when_a_video_is_unchecked(tmp_path: Path) -> None:
-    write_extraction(tmp_path / "ex", "v1", [])
+    store = MemoryStore()
+    store.add_video(PHONE, "v1", [])
     draft = tmp_path / "draft.json"
     draft.write_text(json.dumps({"videos": {"v1": draft_entry(1, labelled_by="claude")}}),
                      encoding="utf-8")
-    result = save(draft, tmp_path / "labels", tmp_path / "ex")
+    result = save(draft, tmp_path / "labels", store)
     assert result.problems
     assert not (tmp_path / "labels").exists()
     with pytest.raises(UsageError, match="no readable draft"):
-        save(tmp_path / "missing.json", tmp_path / "labels", tmp_path / "ex")
+        save(tmp_path / "missing.json", tmp_path / "labels", store)
 
 
 def test_load_gold_needs_both_files(tmp_path: Path) -> None:
@@ -165,11 +158,10 @@ def test_load_gold_needs_both_files(tmp_path: Path) -> None:
 # --- what the LLM said ----------------------------------------------------------------
 
 
-def test_load_ai_maps_names_through_topics_and_marks_unknown_ones(tmp_path: Path) -> None:
-    from launch_radar.topics import load_topic_map
-
-    write_topics(tmp_path)
-    topic_map = load_topic_map(tmp_path / "phone-x.json")
+def test_load_ai_maps_names_through_topics_and_marks_unknown_ones() -> None:
+    store = MemoryStore()
+    add_topics(store)
+    topic_map = load_topic_map(store, PHONE)
     record = {"video_id": "v1", "prompt_version": "v2", "combined": {
         "overall_sentiment": "neutral",
         "aspects": [aspect("Battery Life", "positive"), aspect("overall", "positive"),
@@ -220,23 +212,24 @@ def test_summarise_counts_recall_precision_and_per_sentiment() -> None:
     assert summarise([]).recall.text() == "–"
 
 
-def test_score_all_skips_missing_or_failed_extractions(tmp_path: Path) -> None:
-    extractions, topics = tmp_path / "ex", tmp_path / "topics"
-    write_topics(topics)
-    write_extraction(extractions, "v1", [aspect("battery", "positive")])
-    write_extraction(extractions, "v2", [], status="failed")
+def test_score_all_skips_missing_or_failed_extractions() -> None:
+    store = MemoryStore()
+    add_topics(store)
+    store.add_video(PHONE, "v1", [aspect("battery", "positive")])
+    store.add_video(PHONE, "v2", [], status="failed")
     videos = [gold_video("v1"), gold_video("v2"), gold_video("v3")]
     aspects = [gold_aspect("battery", "positive")]
 
-    scores, skipped = score_all(videos, aspects, extractions, topics)
+    scores, skipped = score_all(videos, aspects, store)
 
     assert [s.gold.video_id for s in scores] == ["v1"]
     assert scores[0].found == {("battery", "positive")}
     assert [(v.video_id, why) for v, why in skipped] == [
-        ("v2", "extraction status 'failed'"), ("v3", "no extraction file")
+        ("v2", "extraction status 'failed'"), ("v3", "no extraction saved")
     ]
+    store.topic_maps.clear()
     with pytest.raises(UsageError, match="launch-radar topics"):
-        score_all(videos, aspects, extractions, tmp_path / "no-topics")
+        score_all(videos, aspects, store)
 
 
 # --- output ---------------------------------------------------------------------------
@@ -250,13 +243,13 @@ def test_report_has_numbers_only_and_mistakes_hold_the_quotes() -> None:
         score_video(gold_video("v1", "en"), gold, ai_video(("battery", "negative"))),
         score_video(gold_video("v2", "hi"), [], ai_video()),
     ]
-    report = render_report(scores, [(gold_video("v3"), "no extraction file")], gold, NOW)
+    report = render_report(scores, [(gold_video("v3"), "no extraction saved")], gold, NOW)
 
     assert "quote about" not in report and "all-day battery" not in report
     assert "| All | 2 |" in report and "| English | 1 |" in report
     assert "| Hindi | 1 |" in report and f"| {PHONE} | 2 |" in report
     assert "1 answer-key features were `other`" in report
-    assert "- v3 (Phone X): no extraction file" in report
+    assert "- v3 (Phone X): no extraction saved" in report
 
     mistakes = render_mistakes(scores, gold)
     assert "| missed | battery | positive | all-day battery | battery name = negative: " \
@@ -269,16 +262,24 @@ def test_report_has_numbers_only_and_mistakes_hold_the_quotes() -> None:
 # --- command line ---------------------------------------------------------------------
 
 
+def database(store: MemoryStore) -> dict[str, Any]:
+    @contextmanager
+    def opened(settings: Settings) -> Iterator[MemoryStore]:
+        yield store
+
+    return {"load_settings": Settings, "open_store": opened}
+
+
 def test_main_save_then_score(tmp_path: Path) -> None:
-    extractions, topics, labels = tmp_path / "ex", tmp_path / "topics", tmp_path / "labels"
-    write_topics(topics)
-    write_extraction(extractions, "v1", [aspect("battery", "positive"),
-                                         aspect("selfie camera", "negative")])
+    store, labels = MemoryStore(), tmp_path / "labels"
+    add_topics(store)
+    store.add_video(PHONE, "v1", [aspect("battery", "positive"),
+                                  aspect("selfie camera", "negative")])
     draft = tmp_path / "draft.json"
     draft.write_text(json.dumps({"videos": {"v1": draft_entry(1)}}), encoding="utf-8")
     lines: list[str] = []
-    kwargs: dict[str, Any] = dict(draft=draft, labels_dir=labels, extractions_dir=extractions,
-                                  topics_dir=topics, eval_dir=tmp_path / "eval",
+    kwargs: dict[str, Any] = dict(draft=draft, labels_dir=labels, eval_dir=tmp_path / "eval",
+                                  **database(store),
                                   clock=lambda: NOW, out=lines.append)
 
     assert main(["save"], **kwargs) == 0
@@ -291,18 +292,19 @@ def test_main_save_then_score(tmp_path: Path) -> None:
 
 def test_main_reports_usage_errors(tmp_path: Path) -> None:
     lines: list[str] = []
+    store = MemoryStore()
     kwargs: dict[str, Any] = dict(draft=tmp_path / "none.json", labels_dir=tmp_path,
-                                  extractions_dir=tmp_path, topics_dir=tmp_path,
-                                  eval_dir=tmp_path / "eval", out=lines.append)
+                                  eval_dir=tmp_path / "eval", out=lines.append,
+                                  **database(store))
     assert main(["save"], **kwargs) == 2
     assert main([], **kwargs) == 2
     assert lines[-1].startswith("Error: no answer key")
 
-    write_extraction(tmp_path / "ex", "v1", [])
+    store.add_video(PHONE, "v1", [])
     draft = tmp_path / "draft.json"
     draft.write_text(json.dumps({"videos": {"v1": draft_entry(1, labelled_by="claude")}}),
                      encoding="utf-8")
-    kwargs.update(draft=draft, extractions_dir=tmp_path / "ex")
+    kwargs.update(draft=draft)
     assert main(["save"], **kwargs) == 2
     assert lines[-1] == "Nothing saved: fix the draft and run again."
 
@@ -314,3 +316,22 @@ def test_main_reports_usage_errors(tmp_path: Path) -> None:
     kwargs.update(labels_dir=tmp_path)
     assert main([], **kwargs) == 2
     assert lines[-1] == "Error: none of the answer-key videos has an extraction to score"
+
+
+def test_main_without_a_usable_database(tmp_path: Path) -> None:
+    @contextmanager
+    def down(settings: Settings) -> Iterator[MemoryStore]:
+        raise DatabaseError("cannot connect")
+        yield
+
+    (tmp_path / "videos.csv").write_text("video_id,product,language,overall\nv1,Phone X,en,"
+                                         "positive\n", encoding="utf-8")
+    (tmp_path / "video_aspects.csv").write_text(",".join(ASPECT_COLUMNS) + "\n"
+                                                "v1,Phone X,w,battery,positive\n",
+                                                encoding="utf-8")
+    for argv in ([], ["save"]):
+        lines: list[str] = []
+        code = main(argv, draft=tmp_path / "none.json", labels_dir=tmp_path,
+                    eval_dir=tmp_path / "eval", load_settings=Settings,
+                    open_store=down, out=lines.append)  # type: ignore[arg-type]
+        assert (code, lines) == (2, ["Error: cannot connect"])

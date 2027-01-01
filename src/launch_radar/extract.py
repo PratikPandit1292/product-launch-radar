@@ -5,22 +5,20 @@ For each video with an English or Hindi transcript: clean it (FR-08), cut it int
 in that piece (R5), combine the pieces into one view of the video, and save it.
 
 Since M4 step 2 (ADR-0003) the run comes from PostgreSQL (or from a run file) and results go
-to PostgreSQL, which also decides what is already done. Each video is saved there first, then
-copied to `data/extractions/<product>/<video_id>.json`, because topics, totals and the report
-still read those files. A database error stops the run; finished videos stay saved.
+to PostgreSQL, which also decides what is already done. Each video is saved as soon as it is
+finished. A database error stops the run; finished videos stay saved.
 
 Providers follow ADR-0004: the main one (Gemini) answers until its free limit is used up
 or its key is rejected, then the backup (Groq) takes over for the rest of the run. A
 server problem moves only that piece to the backup. One failed piece or video never stops
-the run (NFR-04). Results hold quotes from YouTube, so rows and files are deleted after 30
-days like run files (NFR-07).
+the run (NFR-04). Results hold quotes from YouTube, so they are deleted after 30
+days like run files (NFR-07), and so are the JSON files written before M4.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
@@ -58,7 +56,6 @@ from launch_radar.preprocess import chunk_text, clean_text
 logger = logging.getLogger(__name__)
 
 DEFAULT_EXTRACTIONS_DIR = Path("data/extractions")
-EXTRACTION_SCHEMA_VERSION = 1
 LANGUAGES = ("en", "hi")  # FR-09: only English and Hindi are analysed
 
 VideoStatus = Literal["ok", "partial", "failed"]
@@ -276,27 +273,23 @@ def video_status(pieces: Sequence[PieceOutcome]) -> VideoStatus:
     return "partial" if ok else "failed"
 
 
-# --- the saved record and its JSON copy --------------------------------------------
+# --- the saved record --------------------------------------------------------------
 
 
 def video_record(
     source: VideoSource,
     product: str,
-    run_path: Path,
     pieces: Sequence[PieceOutcome],
     created_at: datetime,
 ) -> dict[str, Any]:
     results = [p.result for p in pieces if p.result is not None]
     combined = combine(results)
     return {
-        "schema": EXTRACTION_SCHEMA_VERSION,
         "source_type": "video",
         "video_id": source.video_id,
         "product": product,
-        "title": source.title,
         "language": source.language,
         "caption_type": source.caption_type,
-        "run_file": run_path.as_posix(),
         "prompt_version": prompts.PROMPT_VERSION,
         "created_at": created_at.isoformat(),
         "status": video_status(pieces),
@@ -322,18 +315,11 @@ def video_record(
     }
 
 
-def write_json(path: Path, data: dict[str, Any]) -> None:
-    """Write the whole file or nothing: an interrupted run never leaves half a file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
-
-
 def purge_old_extractions(
     out_dir: Path, now: datetime, days: int = RETENTION_DAYS
 ) -> int:
-    """Delete extraction files created more than `days` ago (NFR-07). Returns how many."""
+    """Delete the JSON files from before M4 (ADR-0003) that were created more than `days` ago
+    (NFR-07). Returns how many."""
     if not out_dir.is_dir():
         return 0
     cutoff = now - timedelta(days=days)
@@ -380,7 +366,6 @@ def finished_videos(extractions: Iterable[dict[str, Any]]) -> set[str]:
 class ExtractSummary:
     product: str
     run_path: Path
-    out_dir: Path
     counts: dict[str, int]
     pieces_by_model: dict[str, int]
     failed: list[str]  # "video_id part n: reason"
@@ -394,14 +379,14 @@ class ExtractionRunner:
         extractors: Sequence[tuple[str, Extractor]],
         *,
         store: ExtractionStore,
-        out_dir: Path = DEFAULT_EXTRACTIONS_DIR,
+        old_files: Path = DEFAULT_EXTRACTIONS_DIR,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         timer: Callable[[], float] = time.monotonic,
         progress: Callable[[str], None] = lambda line: None,
     ) -> None:
         self._failover = FailoverExtractor(extractors)
         self._store = store
-        self._out_dir = out_dir
+        self._old_files = old_files
         self._clock = clock
         self._timer = timer
         self._progress = progress
@@ -419,12 +404,11 @@ class ExtractionRunner:
             no_transcript=run_videos.no_transcript, other_language=run_videos.other_language
         )
         now = self._clock()
-        counts["files_purged"] = purge_old_extractions(self._out_dir, now)
+        counts["files_purged"] = purge_old_extractions(self._old_files, now)
         counts["db_rows_purged"] = sum(self._store.purge(now).values())
         done = (
             set() if redo else finished_videos(self._store.load_extractions(run_videos.product))
         )
-        folder = self._out_dir / slugify(run_videos.product)
         by_model: Counter[str] = Counter()
         failed: list[str] = []
         stopped = ""
@@ -453,10 +437,9 @@ class ExtractionRunner:
                 self._progress(f"{label}: not done ({stopped})")
                 continue
             record = video_record(
-                source, run_videos.product, run_videos.run_path, pieces, self._clock()
+                source, run_videos.product, pieces, self._clock()
             )
             self._store.save_video_extraction(record)
-            write_json(folder / f"{source.video_id}.json", record)
             status = video_status(pieces)
             counts[f"videos_{status}"] += 1
             for p in pieces:
@@ -476,7 +459,6 @@ class ExtractionRunner:
         return ExtractSummary(
             product=run_videos.product,
             run_path=run_videos.run_path,
-            out_dir=folder,
             counts=dict(counts),
             pieces_by_model=dict(by_model),
             failed=failed,
