@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -9,6 +9,7 @@ from launch_radar.db.models import AspectScore, Comment, Extraction, Product, Ru
 from launch_radar.db.store import Store, parse_time
 from launch_radar.preprocess import prepare_run
 from launch_radar.report import Card
+from launch_radar.window import WatchedProduct, Window
 
 DAY1 = datetime(2027, 1, 1, 8, 0, tzinfo=UTC)
 DAY2 = DAY1 + timedelta(days=1)
@@ -257,6 +258,29 @@ def test_topic_map_is_replaced_and_keeps_its_order(store: Store) -> None:
     store.save_topic_map({**record, "topics": [], "other": ["old"]})
     store.save_topic_map(record)
     assert store.load_topic_map("Phone X") == record
+
+
+def test_a_product_is_watched_completed_and_watched_again(store: Store) -> None:
+    window = Window.from_launch(date(2027, 1, 15))
+    assert store.load_product("Phone X") is None
+    assert store.watch_product("Phone X", window, ["camera"]) == WatchedProduct(
+        "Phone X", ("camera",), window)
+    store.complete_product("phone x")
+    saved = store.load_product("Phone X")
+    assert saved is not None and saved.completed
+    later = Window.from_launch(date(2027, 3, 1))
+    assert store.watch_product("Phone X", later) == WatchedProduct("Phone X", ("camera",), later)
+    assert [p.name for p in store.load_products()] == ["Phone X"]
+
+
+def test_a_run_changes_the_keywords_only_when_the_product_is_not_watched(store: Store) -> None:
+    store.save_run(run(DAY1, video()))
+    before = store.load_product("Phone X")
+    assert before is not None and before.window is None
+    store.watch_product("Phone X", Window.from_launch(date(2027, 1, 15)), ["price"])
+    store.save_run(run(DAY2, video()))
+    after = store.load_product("Phone X")
+    assert after is not None and after.keywords == ("price",) != before.keywords
 
 
 def test_scores_are_replaced_per_product(store: Store, built_db: Engine) -> None:
