@@ -137,7 +137,7 @@ def test_cli_status_before_and_after_upgrade(empty_db: Engine) -> None:
     code, out, _ = run_cli(url, "status")
     assert code == 0 and "no tables yet. Run: launch-radar db upgrade" in out
     code, out, _ = run_cli(url, "upgrade")
-    assert code == 0 and "0001 (up to date)" in out
+    assert code == 0 and "0002 (up to date)" in out
     assert all(f"  {table}" in out for table in TABLES)
     assert run_cli(url, "status")[1] == out
 
@@ -147,7 +147,7 @@ def test_a_version_this_code_does_not_know_is_not_up_to_date(empty_db: Engine) -
     with empty_db.begin() as connection:
         connection.execute(text("UPDATE alembic_version SET version_num = '0000'"))
     assert not status(empty_db).up_to_date
-    assert "this code expects 0001" in run_cli(dbtools.test_database_url(), "status")[1]
+    assert "this code expects 0002" in run_cli(dbtools.test_database_url(), "status")[1]
 
 
 def test_refused_change_is_a_plain_error(empty_db: Engine) -> None:
@@ -183,14 +183,15 @@ def rows_of(product_id: int, video_ref: int) -> dict[str, Any]:
 
     return {
         "product": product,
+        "run": lambda: Run(product_id=product_id, started_at=NOW, stats={}),
         "video": lambda: video(product_id),
         "transcript": lambda: Transcript(video_ref=video_ref, language="hi",
                                          caption_type="auto", text="x", fetched_at=NOW),
         "comment": lambda: Comment(video_ref=video_ref, comment_id="c1", text="x",
                                    fetched_at=NOW),
         "extraction": lambda: Extraction(
-            product_id=product_id, source_type="comment", source_id="c1", aspects=[], claims=[],
-            red_flags=[], overall_sentiment="neutral", **text_, **when),
+            product_id=product_id, source_type="comment", source_id="c1", video_id="v1",
+            aspects=[], claims=[], red_flags=[], overall_sentiment="neutral", **text_, **when),
         "topic_map": lambda: TopicMapRow(product_id=product_id, member="cam", aspect="camera",
                                          updated_at=NOW, **text_, **when),
         "score": score,
@@ -204,7 +205,7 @@ def rows_of(product_id: int, video_ref: int) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("kind", [
-    "product", "video", "transcript", "comment", "extraction", "topic_map", "score",
+    "product", "run", "video", "transcript", "comment", "extraction", "topic_map", "score",
     "score without day", "overall score", "topic card",
 ])
 def test_the_same_row_twice_is_refused(db: Connection, kind: str) -> None:

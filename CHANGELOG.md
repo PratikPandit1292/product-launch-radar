@@ -11,6 +11,9 @@ Every pull request adds one line under **[Unreleased]**.
 - PostgreSQL foundation: 9 tables built by migration 0001, `launch-radar db upgrade` and
   `launch-radar db status`, and database tests on a real PostgreSQL in CI. The other commands
   still use JSON files (ADR-0003 accepted, M4 step 1).
+- `launch-radar db import`: copies the saved JSON files (runs, analyses, comment labels, topics,
+  report cards) into the database through the new `db/store.py`, with their original dates so
+  the 30-day deletion stays right; migration 0002 (M4 step 2, part 1).
 
 ## [0.3.0] - 2026-12-30: M3, aggregation and evaluation
 

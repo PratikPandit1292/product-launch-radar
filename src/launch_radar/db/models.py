@@ -70,7 +70,10 @@ class Product(Base):
 
 class Run(Base):
     __tablename__ = "runs"
-    __table_args__ = (CheckConstraint("status IN ('running', 'ok', 'failed')", name="status"),)
+    __table_args__ = (
+        UniqueConstraint("product_id", "started_at"),
+        CheckConstraint("status IN ('running', 'ok', 'failed')", name="status"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     product_id: Mapped[int] = mapped_column(
@@ -137,22 +140,35 @@ class Comment(Base):
 
 
 class Extraction(Base):
-    """What the LLM said about one video or one comment, once per prompt version."""
+    """What the LLM said about one video or one comment, once per prompt version.
+
+    Date, language and sponsorship are copied here, so totals still work after the video and
+    its comments are deleted."""
 
     __tablename__ = "extractions"
     __table_args__ = (
         UniqueConstraint("product_id", "source_type", "source_id", "prompt_version"),
         CheckConstraint("source_type IN ('video', 'comment')", name="source_type"),
+        CheckConstraint("status IN ('ok', 'partial', 'failed')", name="status"),
+        CheckConstraint(
+            "sponsor_group IN ('sponsored', 'organic', 'unknown')", name="sponsor_group"
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"))
     source_type: Mapped[str]
     source_id: Mapped[str]  # the YouTube video or comment ID
+    video_id: Mapped[str]  # the YouTube video, also for a comment
+    status: Mapped[str] = mapped_column(server_default="ok")
     overall_sentiment: Mapped[str]
     aspects: Mapped[list[Any]]
     claims: Mapped[list[Any]]
     red_flags: Mapped[list[Any]]
+    language: Mapped[str | None]
+    published_at: Mapped[datetime | None]  # of the video or the comment
+    sponsor_group: Mapped[str] = mapped_column(server_default="unknown")
+    details: Mapped[dict[str, Any]] = mapped_column(server_default="{}")  # pieces, or likes
     model: Mapped[str]
     prompt_version: Mapped[str]
     created_at: Mapped[datetime] = mapped_column(index=True)

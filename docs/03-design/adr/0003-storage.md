@@ -8,4 +8,5 @@
 - PostgreSQL 18, installed on the laptop (no Docker). The unique rule on `aspect_scores` needs version 15 or newer (`NULLS NOT DISTINCT`).
 - SQLAlchemy 2 describes the tables (`src/launch_radar/db/models.py`), psycopg 3 connects, and Alembic migrations build and change them (`launch-radar db upgrade`). A test fails when the models and the migrations differ.
 - The address, with its password, is `DATABASE_URL` in `.env`; it is never printed in full.
-- The commands still read and write JSON files until M4 step 2 moves them to the database.
+- M4 step 2 moves the commands to the database in four parts. Part 1 is `db/store.py`, which saves and loads the same records as the JSON files, and `launch-radar db import`, which copies the existing files. Until the later parts, the other commands still read and write JSON files.
+- Two things stay in files for now: the download cache (`data/cache/`, temporary by design) and the run files, which the evaluation tools read.

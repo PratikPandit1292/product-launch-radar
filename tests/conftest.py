@@ -23,8 +23,14 @@ def empty_db() -> Iterator[Engine]:
 
 
 @pytest.fixture
-def db(empty_db: Engine) -> Iterator[Connection]:
-    """A connection to a freshly built test database."""
+def built_db(empty_db: Engine) -> Engine:
+    """The test database with every table, all empty."""
     upgrade(empty_db)
-    with empty_db.connect() as connection:
+    return empty_db
+
+
+@pytest.fixture
+def db(built_db: Engine) -> Iterator[Connection]:
+    """A connection to a freshly built test database."""
+    with built_db.connect() as connection:
         yield connection
