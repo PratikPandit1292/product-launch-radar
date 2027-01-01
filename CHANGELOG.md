@@ -27,6 +27,9 @@ Every pull request adds one line under **[Unreleased]**.
 - `launch-radar topics`, `totals` and `report`, and the video scoring, read from the database
   and save to it, so they now need `DATABASE_URL`. No command writes JSON copies of its results
   any more; old ones are still deleted after 30 days (M4 step 2, part 4).
+- `extract`, `comments` and the report's topic cards send up to 4 LLM calls at the same time,
+  still within each provider's free pace; results are saved and shown in the same order as
+  before (NFR-01, not met yet: see R7).
 
 ### Fixed
 - Run files no longer keep reused comments and transcripts past 30 days: they record when each
