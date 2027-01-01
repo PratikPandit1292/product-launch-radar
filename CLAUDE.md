@@ -40,7 +40,7 @@ python -m launch_radar.videoscore             # score saved video extractions vs
 
 `launch-radar` (or `python -m launch_radar`) exits 0 on success, 1 when the run fails (quota, YouTube refused, offline; for `extract` and `comments`, every LLM provider ran out) and 2 on usage errors (no key, empty product, no run file to extract from). It spends real quota, so tests use the fakes in `tests/test_cli.py`.
 
-CI (`.github/workflows/ci.yml`) runs only `ruff check`, `mypy src` and `pytest`, on Python 3.13. `ruff format --check` is not enforced. On Windows it reports every file as unformatted because `core.autocrlf` gives the working copy CRLF line endings.
+CI (`.github/workflows/ci.yml`) runs `ruff check`, `mypy src` and `pytest` on Python 3.13, plus a `secrets` job: gitleaks over the full history (NFR-05). In tests, reuse the allowed fake keys or keep them obviously short; allow an exact value in `.gitleaks.toml`, never a folder. `ruff format --check` is not enforced. On Windows it reports every file as unformatted because `core.autocrlf` gives the working copy CRLF line endings.
 
 ## Code layout and conventions
 
