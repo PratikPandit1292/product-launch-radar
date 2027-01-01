@@ -62,7 +62,7 @@ docs/
 | D8 | Aspects found in two passes: free-form per video, then merged into 6 to 10 standard aspects per product (ADR-0006) | |
 | D9 | Test coverage target: at least 70% on core logic, CI must be green to merge | |
 | D10 | Single user, no login. Dashboard runs locally or behind a private link | |
-| D11 | Run cadence: daily in week 1, every 2 to 3 days in weeks 2 and 3, twice in week 4, final report on day 28 | |
+| D11 | Run cadence: daily in week 1, every 2 to 3 days in weeks 2 and 3, twice in week 4, final report on day 28 | M4 (2027-01-01): collection on days 1 to 7, 9, 11, 14, 16, 18, 21, 25 and 28; reports on days 7, 14, 21 and 28. Missed days get one catch-up run (`run_calendar.py`) |
 | D12 | Max 50 new videos per run, top 15 videos get comment refreshes | Was "per product" until M4: a product that reached 50 on launch day would never have got a new video (FR-06) |
 
 ---
